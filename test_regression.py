@@ -163,7 +163,7 @@ if __name__ == "__main__" or True:
 
 def test_tier2_features():
     """Coverage for hydration, fiber, sample day, and batch mode."""
-    from nutrition_core import ClientProfile, build_plan, estimate_water_oz, estimate_fiber_g
+    from nutrition_core import ClientProfile, build_plan
     print("\n=== Tier 2 feature checks ===")
     fails = 0
 
@@ -219,3 +219,186 @@ def test_tier2_features():
 
 
 test_tier2_features()
+
+
+def test_life_stage_and_override():
+    """Pregnancy, nursing, protein override and the saved client file."""
+    import itertools
+    import json
+    from nutrition_core import (
+        ACTIVITY_MULTIPLIERS, FAT_LOSS_INTENSITIES, GOALS, GAIN_GOALS,
+        ClientProfile, build_plan, validate_profile, life_stage_gate,
+        calculate_bmr_mifflin, calculate_target_calories, bmi_category,
+        gestational_gain_range, minimum_protein_g,
+        PREGNANCY_CALORIE_ADD, LACTATION_CALORIE_ADD, NURSING_MIN_CALORIES,
+    )
+    from client_file import build_client_file, parse_client_file, previous_snapshot
+
+    print("\n=== Life stage, override and client file checks ===")
+    fails = 0
+
+    def report(label, bad, total=None):
+        nonlocal fails
+        fails += bad
+        extra = f" ({total:,} cases)" if total else ""
+        print(f"{label}: {'OK' if bad == 0 else f'FAIL x{bad}'}{extra}")
+
+    weights = [100.0, 135.0, 168.0, 216.0, 300.0]
+    heights = [(4, 11), (5, 5), (6, 5)]
+    acts = list(ACTIVITY_MULTIPLIERS)
+
+    # 1. Switched off, the new layers change nothing.
+    bad = n = 0
+    for goal, w, (f, i), act in itertools.product(GOALS, weights, heights, acts):
+        for flt in (FAT_LOSS_INTENSITIES if goal == "Fat Loss" else [None]):
+            gw = w - 20 if goal == "Fat Loss" else w + 15 if goal in GAIN_GOALS else w
+            p = ClientProfile(gender="Female", weight_lbs=w, feet=f, inches=i,
+                              goal_weight_lbs=gw, activity_level=act,
+                              primary_goal=goal, fat_loss_type=flt)
+            plan = build_plan(p, 50)
+            expected, _ = calculate_target_calories(plan.tdee, goal, flt)
+            n += 1
+            if (plan.target_calories != expected or plan.life_stage_add != 0
+                    or plan.floor_applied or plan.protein_overridden
+                    or plan.daily_calorie_delta != expected - plan.tdee):
+                bad += 1
+    report("no life stage / no override leaves the plan untouched", bad, n)
+
+    # 2. Pregnancy: maintenance on pre-pregnancy weight + the trimester amount.
+    bad = n = 0
+    for tri, w, (f, i), act, goal in itertools.product(
+            (1, 2, 3), weights, heights, acts, ("Maintenance", "Fat Loss", "Muscle Gain")):
+        pre = w - 12
+        p = ClientProfile(gender="Female", age=31, weight_lbs=w, feet=f, inches=i,
+                          goal_weight_lbs=w - 30, activity_level=act, primary_goal=goal,
+                          fat_loss_type="Aggressive", life_stage="Pregnant", trimester=tri,
+                          pre_pregnancy_weight_lbs=pre, provider_cleared=True)
+        plan = build_plan(p, 50)
+        tdee = round(calculate_bmr_mifflin(31, pre, f, i, "Female") * ACTIVITY_MULTIPLIERS[act])
+        n += 1
+        if (plan.target_calories != tdee + PREGNANCY_CALORIE_ADD[tri]
+                or plan.target_calories < plan.tdee      # never a deficit
+                or plan.timeframe is not None
+                or plan.daily_calorie_delta != 0):
+            bad += 1
+    report("pregnancy = maintenance + 0/340/450, never a deficit", bad, n)
+
+    # 3. Nursing: goal math first, +500 after, 1,800 floor.
+    bad = n = floored = 0
+    for goal, w, (f, i), act in itertools.product(GOALS, weights, heights, acts):
+        for flt in (FAT_LOSS_INTENSITIES if goal == "Fat Loss" else [None]):
+            gw = w - 20 if goal == "Fat Loss" else w + 15 if goal in GAIN_GOALS else w
+            p = ClientProfile(gender="Female", weight_lbs=w, feet=f, inches=i,
+                              goal_weight_lbs=gw, activity_level=act, primary_goal=goal,
+                              fat_loss_type=flt, life_stage="Nursing", provider_cleared=True)
+            plan = build_plan(p, 50)
+            goal_cal, _ = calculate_target_calories(plan.tdee, goal, flt)
+            expected = max(NURSING_MIN_CALORIES, goal_cal + LACTATION_CALORIE_ADD)
+            n += 1
+            floored += plan.floor_applied
+            if (plan.target_calories != expected
+                    or plan.floor_applied != (goal_cal + LACTATION_CALORIE_ADD < NURSING_MIN_CALORIES)
+                    or plan.target_calories < NURSING_MIN_CALORIES):
+                bad += 1
+    report(f"nursing = goal calories + 500, floor 1,800 ({floored} floored)", bad, n)
+
+    # 4. Male clients: life stage is ignored entirely.
+    a = build_plan(ClientProfile(gender="Male"), 50)
+    b = build_plan(ClientProfile(gender="Male", life_stage="Pregnant", trimester=3,
+                                 provider_cleared=True), 50)
+    report("life stage ignored for male clients",
+           int((a.target_calories, a.protein_g, a.fat_g, a.carb_g)
+               != (b.target_calories, b.protein_g, b.fat_g, b.carb_g) or b.life_stage != "None"))
+
+    # 5. Gates and blocking validation.
+    base = dict(gender="Female", weight_lbs=160.0, goal_weight_lbs=160.0,
+                primary_goal="Maintenance", fat_loss_type=None)
+    checks = [
+        life_stage_gate(ClientProfile(**base, life_stage="Pregnant", provider_cleared=True)) is not None,
+        life_stage_gate(ClientProfile(**base, life_stage="Pregnant", trimester=2)) is not None,
+        life_stage_gate(ClientProfile(**base, life_stage="Nursing")) is not None,
+        life_stage_gate(ClientProfile(**base, life_stage="Nursing", provider_cleared=True)) is None,
+        life_stage_gate(ClientProfile(**base)) is None,
+        bool(validate_profile(ClientProfile(**{**base, "primary_goal": "Fat Loss",
+                                               "fat_loss_type": "Low", "goal_weight_lbs": 150.0},
+                                            life_stage="Pregnant", trimester=2,
+                                            provider_cleared=True))),
+        validate_profile(ClientProfile(**base, life_stage="Pregnant", trimester=2,
+                                       provider_cleared=True)) == [],
+    ]
+    report("clearance / trimester gates and pregnancy goal lock", checks.count(False))
+
+    # 6. BMI categories and weight-gain ranges at their boundaries.
+    expected = {18.4: (28, 40), 18.5: (25, 35), 24.9: (25, 35), 25.0: (15, 25),
+                29.9: (15, 25), 30.0: (11, 20), 41.0: (11, 20)}
+    report("BMI boundaries -> recommended gain ranges",
+           sum(gestational_gain_range(bmi) != rng for bmi, rng in expected.items())
+           + int(bmi_category(22.0) != "Normal weight"))
+
+    # 7. Protein override: calories never move; the two hand-built reports reproduce.
+    bad = n = 0
+    for goal, w, override, bal in itertools.product(
+            GOALS, weights, (60, 110, 150, 190, 240), (0, 50, 100)):
+        gw = w - 20 if goal == "Fat Loss" else w + 15 if goal in GAIN_GOALS else w
+        p = ClientProfile(weight_lbs=w, goal_weight_lbs=gw, primary_goal=goal,
+                          fat_loss_type="Moderate" if goal == "Fat Loss" else None,
+                          protein_override_g=override)
+        plan = build_plan(p, bal)
+        n += 1
+        if plan.protein_g != override or abs(plan.macro_calorie_total - plan.target_calories) > 3:
+            bad += 1
+        if plan.protein_overridden != (override != plan.formula_protein_g):
+            bad += 1
+    report("override keeps total calories fixed (within rounding)", bad, n)
+
+    mod = "Moderately Active (moderate exercise 3-5 days/week)"
+    s = build_plan(ClientProfile(age=59, gender="Female", feet=5, inches=7, weight_lbs=216.0,
+                                 goal_weight_lbs=190.0, activity_level=mod,
+                                 protein_override_g=165), 50)
+    k = build_plan(ClientProfile(age=39, gender="Female", feet=6, inches=5, weight_lbs=228.3,
+                                 goal_weight_lbs=228.3, activity_level=mod,
+                                 primary_goal="Body Recomposition", fat_loss_type=None,
+                                 protein_override_g=180), 50)
+    report("override reproduces the two hand-adjusted reports exactly",
+           int((s.target_calories, s.protein_g, s.fat_g, s.carb_g) != (2091, 165, 79.5, 178.9))
+           + int((k.target_calories, k.protein_g, k.fat_g, k.carb_g) != (2801, 180, 104.1, 286.1)))
+
+    nursing = ClientProfile(**base, life_stage="Nursing", provider_cleared=True)
+    low = ClientProfile(**base, life_stage="Nursing", provider_cleared=True,
+                        protein_override_g=minimum_protein_g(nursing) - 1)
+    ok_ = ClientProfile(**base, life_stage="Nursing", provider_cleared=True,
+                        protein_override_g=minimum_protein_g(nursing))
+    report("override cannot go below the pregnancy / nursing protein minimum",
+           int(not validate_profile(low)) + int(bool(validate_profile(ok_))))
+
+    # 8. Saved client file.
+    p = ClientProfile(client_name="Test Client", gender="Female", weight_lbs=168.0,
+                      goal_weight_lbs=145.0, plan_date="2026-12-21", life_stage="Nursing",
+                      provider_cleared=True, protein_override_g=140, fat_carb_balance=70)
+    plan = build_plan(p, 70)
+    earlier = [{"date": "2026-11-30", "weight_lbs": 172.4, "target_calories": 2448},
+               {"date": "bad", "weight_lbs": 1}, "junk"]
+    saved = json.loads(json.dumps(build_client_file(p, plan, earlier)))
+    loaded, history = parse_client_file(saved)
+    legacy, legacy_history = parse_client_file({"client_name": "Old", "weight_lbs": 200.0,
+                                                "goal_weight_lbs": 180.0,
+                                                "primary_goal": "Fat Loss"})
+    problems = [
+        loaded != p,
+        [e["date"] for e in history] != ["2026-11-30", "2026-12-21"],
+        len(build_client_file(p, plan, history)["history"]) != 2,     # same-day re-save
+        previous_snapshot(history, "2026-12-21")["date"] != "2026-11-30",
+        legacy.client_name != "Old" or legacy_history != [],
+    ]
+    try:
+        parse_client_file(["not", "a", "client"])
+        problems.append(True)
+    except ValueError:
+        pass
+    report("client file: round trip, history merge, legacy format, bad input", sum(problems))
+
+    print(f"\nLife stage / override failures: {fails}")
+    return fails
+
+
+test_life_stage_and_override()

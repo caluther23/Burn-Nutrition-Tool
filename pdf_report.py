@@ -1,7 +1,9 @@
 """
 pdf_report.py
 -------------
-Branded two-page PDF generation for the Client Nutrition Report.
+Branded PDF generation for the Client Nutrition Report, plus the shared
+client-facing wording (reasoning and pregnancy / nursing explanations) used by
+the app, the PDF and the email draft so the three can never drift apart.
 """
 
 from __future__ import annotations
@@ -18,12 +20,17 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import inch
 from reportlab.platypus import (
-    HRFlowable, Image, KeepTogether, PageBreak, Paragraph,
+    HRFlowable, Image, KeepTogether, Paragraph,
     SimpleDocTemplate, Spacer, Table, TableStyle,
 )
 from reportlab.lib.utils import ImageReader
 
-from nutrition_core import ClientProfile, NutritionPlan
+from nutrition_core import (
+    LACTATION_CALORIE_ADD, LIFE_STAGE_NURSING, LIFE_STAGE_PREGNANT,
+    NURSING_MIN_CALORIES, PREGNANCY_CALORIE_ADD, PREGNANCY_GOAL,
+    PROTEIN_OVERRIDE_WARN_G_PER_LB, TRIMESTER_LABELS,
+    ClientProfile, NutritionPlan,
+)
 
 
 def esc(text: str) -> str:
@@ -100,14 +107,20 @@ def _styles() -> dict[str, ParagraphStyle]:
 
 def _metric_row(items: list[tuple[str, str]], s: dict, accent_last: bool = True) -> Table:
     """A row of boxed metric cards."""
+    # On the blue accent card the grey label is hard to read, so it goes navy.
+    accent_label = ParagraphStyle("RBigLabelAccent", parent=s["biglabel"],
+                                  textColor=DEEP_NAVY)
     cells = []
-    for label, value in items:
+    for idx, (label, value) in enumerate(items):
+        on_accent = accent_last and idx == len(items) - 1
         cells.append([
             Paragraph(value, s["bignum"]),
-            Paragraph(label.upper(), s["biglabel"]),
+            Paragraph(f"<b>{label.upper()}</b>" if on_accent else label.upper(),
+                      accent_label if on_accent else s["biglabel"]),
         ])
 
-    inner = [Table(c, colWidths=[2.05 * inch]) for c in
+    col_w = 6.6 * inch / max(1, len(items))
+    inner = [Table(c, colWidths=[col_w - 0.15 * inch]) for c in
              [[[cell[0]], [cell[1]]] for cell in cells]]
     for t in inner:
         t.setStyle(TableStyle([
@@ -116,7 +129,7 @@ def _metric_row(items: list[tuple[str, str]], s: dict, accent_last: bool = True)
             ("ALIGN", (0, 0), (-1, -1), "CENTER"),
         ]))
 
-    outer = Table([inner], colWidths=[2.2 * inch] * len(items))
+    outer = Table([inner], colWidths=[col_w] * len(items))
     style = [
         ("BOX", (0, 0), (-1, -1), 0.75, BORDER_GREY),
         ("INNERGRID", (0, 0), (-1, -1), 0.75, BORDER_GREY),
@@ -336,47 +349,259 @@ def _page_furniture(canvas, doc):
     canvas.restoreState()
 
 
+
+
+# ============================================================
+#  SHARED CLIENT-FACING WORDING
+#  Used by the app, the PDF and the email draft. Only <b> tags are used so the
+#  app can convert them to Markdown and the email can strip them.
+# ============================================================
+
+def _anchor_phrase(plan: NutritionPlan) -> str:
+    return {
+        "goal weight": "your goal weight",
+        "pre-pregnancy weight": "your pre-pregnancy weight",
+    }.get(plan.protein_anchor_label, "your bodyweight")
+
+
+def _override_sentence(plan: NutritionPlan) -> str:
+    """Explains a trainer-set protein target. Empty when protein follows the rule."""
+    if not plan.protein_overridden:
+        return ""
+    per_lb = (plan.protein_g / plan.protein_anchor_weight_lbs
+              if plan.protein_anchor_weight_lbs else 0)
+    anchor = _anchor_phrase(plan)
+
+    if plan.protein_g < plan.formula_protein_g:
+        text = (f" Your protein target has been set to <b>{plan.protein_g}g</b> — a "
+                f"deliberate adjustment to a number you can realistically hit every day.")
+        if per_lb >= PROTEIN_OVERRIDE_WARN_G_PER_LB:
+            text += (f" At <b>{per_lb:.2f}g per pound of {anchor}</b> it still sits in "
+                     f"the range that protects lean mass.")
+        text += (" The calories that freed up were split evenly between fat and carbs, "
+                 "so your total calories are unchanged.")
+        return text
+
+    return (f" Your protein target has been raised to <b>{plan.protein_g}g</b> "
+            f"({per_lb:.2f}g per pound of {anchor}) to give recovery and lean mass "
+            f"extra support. The calories for it came evenly out of fat and carbs, so "
+            f"your total calories are unchanged.")
+
+
 def build_why_text(profile: ClientProfile, plan: NutritionPlan) -> str:
     """Goal-aware explanation shared by the app, the PDF, and the email draft."""
-    goal = profile.primary_goal
-    pct_of_tdee = round(plan.target_calories / plan.tdee * 100) if plan.tdee else 100
+    pregnant = plan.life_stage == LIFE_STAGE_PREGNANT
+    nursing = plan.life_stage == LIFE_STAGE_NURSING
+    goal = PREGNANCY_GOAL if pregnant else profile.primary_goal
 
+    # Goal math is described against TDEE; any life-stage calories are
+    # explained separately so the two never blur together.
+    goal_cal = plan.goal_calories or plan.target_calories
+    goal_delta = abs(goal_cal - plan.tdee)
+    pct_of_tdee = round(goal_cal / plan.tdee * 100) if plan.tdee else 100
+    override = _override_sentence(plan)
+
+    # ---------- Pregnancy ----------
+    if pregnant:
+        basis = (", calculated from your pre-pregnancy weight"
+                 if plan.used_pre_pregnancy_weight else "")
+        text = (f"We estimated your daily energy needs at {plan.tdee:,} calories — your BMR "
+                f"({plan.bmr:.0f}) scaled for your activity level{basis}.")
+        label = TRIMESTER_LABELS.get(plan.trimester, "")
+        if plan.life_stage_add:
+            text += (f" Your {label} trimester adds <b>{plan.life_stage_add} calories a "
+                     f"day</b>, for a daily target of <b>{plan.target_calories:,}</b>.")
+        else:
+            text += (f" In the {label} trimester no extra calories are needed, so your "
+                     f"daily target matches that estimate at "
+                     f"<b>{plan.target_calories:,}</b>.")
+        text += (" This plan is built to fuel you and your baby well; weight-loss "
+                 "targets are not used during pregnancy.")
+        if override:
+            return text + override
+        return text + (f" Protein is set from {_anchor_phrase(plan)} to support your own "
+                       f"tissue and your baby's growth.")
+
+    # ---------- Goal sentence (wording unchanged from the original report) ----------
+    protein = ""
     if goal == "Fat Loss" and profile.fat_loss_type:
-        return (
+        text = (
             f"We calculated your BMR ({plan.bmr:.0f} cal) and estimated your daily "
             f"expenditure at {plan.tdee} cal. For a <b>{profile.fat_loss_type}</b> fat loss "
             f"approach, calories are set at <b>{pct_of_tdee}% of your TDEE</b> — a daily "
-            f"deficit of about {abs(plan.daily_calorie_delta)} calories. Protein is anchored "
-            f"to your goal weight to help protect lean mass while you are in a deficit."
+            f"deficit of about {goal_delta} calories."
         )
-    if goal == "Muscle Gain":
-        return (
+        protein = (" Protein is anchored to your goal weight to help protect lean mass "
+                   "while you are in a deficit.")
+    elif goal == "Muscle Gain":
+        text = (
             f"We calculated your BMR ({plan.bmr:.0f} cal) and estimated your daily "
             f"expenditure at {plan.tdee} cal, then applied a controlled surplus of about "
-            f"{abs(plan.daily_calorie_delta)} calories per day. This supports muscle growth "
-            f"while limiting unnecessary fat gain. Protein is set from your current bodyweight "
-            f"to supply the raw material for new tissue."
+            f"{goal_delta} calories per day. This supports muscle growth "
+            f"while limiting unnecessary fat gain."
         )
-    if goal == "Reverse Diet":
-        return (
+        protein = (" Protein is set from your current bodyweight to supply the raw "
+                   "material for new tissue.")
+    elif goal == "Reverse Diet":
+        text = (
             f"We calculated your BMR ({plan.bmr:.0f} cal) and estimated your daily "
             f"expenditure at {plan.tdee} cal. Calories are then raised gradually — about "
-            f"{abs(plan.daily_calorie_delta)} above your estimate — to help restore energy "
+            f"{goal_delta} above your estimate — to help restore energy "
             f"and metabolic rate after a period of dieting, without a sharp rebound."
         )
-    if goal == "Body Recomposition":
-        return (
+    elif goal == "Body Recomposition":
+        text = (
             f"We calculated your BMR ({plan.bmr:.0f} cal) and estimated your daily "
             f"expenditure at {plan.tdee} cal, then applied a small deficit of about "
-            f"{abs(plan.daily_calorie_delta)} calories. Paired with consistent resistance "
+            f"{goal_delta} calories. Paired with consistent resistance "
             f"training and high protein, this supports losing fat and building muscle at "
             f"the same time."
         )
-    return (
-        f"We calculated your BMR ({plan.bmr:.0f} cal) and estimated your daily expenditure "
-        f"at {plan.tdee} cal. Your calories are set at maintenance to support training "
-        f"performance and long-term consistency without driving weight change."
-    )
+    else:
+        text = (
+            f"We calculated your BMR ({plan.bmr:.0f} cal) and estimated your daily expenditure "
+            f"at {plan.tdee} cal. Your calories are set at maintenance to support training "
+            f"performance and long-term consistency without driving weight change."
+        )
+
+    # ---------- Nursing ----------
+    if nursing:
+        if plan.floor_applied:
+            text += (f" Because you are nursing, we add {plan.life_stage_add} calories a day "
+                     f"for milk production and hold your target at "
+                     f"<b>{plan.target_calories:,}</b> — the minimum we use while nursing "
+                     f"to protect milk supply.")
+        else:
+            text += (f" Because you are nursing, we then add <b>{plan.life_stage_add} "
+                     f"calories a day</b> for milk production, for a daily target of "
+                     f"<b>{plan.target_calories:,}</b>.")
+
+    return text + (override or protein)
+
+
+def build_life_stage_text(profile: ClientProfile, plan: NutritionPlan) -> Optional[dict]:
+    """The short educational explanation of a pregnancy / nursing adjustment.
+
+    Returns {"title", "paragraphs", "provider_note"} or None when no life
+    stage applies. Written for the member: what changed, why, and what to
+    expect next.
+    """
+    if plan.life_stage == LIFE_STAGE_PREGNANT:
+        label = TRIMESTER_LABELS.get(plan.trimester, "")
+        t2, t3 = PREGNANCY_CALORIE_ADD[2], PREGNANCY_CALORIE_ADD[3]
+        paragraphs = []
+
+        if plan.life_stage_add:
+            paragraphs.append(
+                f"<b>What changed:</b> in the {label} trimester your body needs about "
+                f"<b>{plan.life_stage_add} extra calories a day</b>. We add that to your "
+                f"usual maintenance needs ({plan.tdee:,}) for a daily target of "
+                f"<b>{plan.target_calories:,}</b>."
+            )
+        else:
+            paragraphs.append(
+                f"<b>What changed:</b> nothing yet, and that is by design. In the {label} "
+                f"trimester your energy needs are about the same as before pregnancy, so "
+                f"your target stays at your maintenance level of "
+                f"<b>{plan.target_calories:,}</b>."
+            )
+
+        paragraphs.append(
+            f"<b>Why a set number and not a percentage:</b> the energy a growing baby "
+            f"needs is about the same whatever your size, so the standard guidance is a "
+            f"fixed amount per trimester — <b>+0</b> in the 1st, <b>+{t2}</b> in the 2nd, "
+            f"<b>+{t3}</b> in the 3rd. We will update your target as you move from one "
+            f"trimester to the next."
+        )
+
+        if plan.gain_range:
+            lo, hi = plan.gain_range
+            gain = (f"<b>Healthy weight gain:</b> based on your pre-pregnancy BMI of "
+                    f"{plan.pre_pregnancy_bmi:g}, the recommended total gain across the "
+                    f"whole pregnancy is <b>{lo}–{hi} lbs</b>.")
+            if plan.gain_so_far is not None and 0 < plan.gain_so_far <= hi:
+                gain += f" You are {plan.gain_so_far:g} lbs above your starting weight so far."
+        else:
+            gain = ("<b>Healthy weight gain:</b> the recommended total across a pregnancy "
+                    "depends on your weight before it, and ranges from 11–20 lbs to "
+                    "28–40 lbs. Your provider can tell you where you fall.")
+        paragraphs.append(gain)
+
+        return {
+            "title": "Your Pregnancy Adjustment",
+            "paragraphs": paragraphs,
+            "provider_note": (
+                "Prepared after confirming that your healthcare provider has cleared you "
+                "for a nutrition and exercise program. These figures assume one baby. "
+                "Your OB, midwife, or a registered dietitian is the authority on your "
+                "nutrition during pregnancy — if their guidance differs from anything "
+                "here, follow theirs."
+            ),
+        }
+
+    if plan.life_stage == LIFE_STAGE_NURSING:
+        if plan.floor_applied:
+            first = (
+                f"<b>What changed:</b> making breast milk uses roughly "
+                f"<b>{LACTATION_CALORIE_ADD} calories a day</b>, so we add that on top of "
+                f"your goal calories. That came out below our nursing minimum, so your "
+                f"target is held at <b>{plan.target_calories:,}</b>."
+            )
+        else:
+            first = (
+                f"<b>What changed:</b> making breast milk uses roughly "
+                f"<b>{LACTATION_CALORIE_ADD} calories a day</b>, so we add that on top of "
+                f"your goal calories ({plan.goal_calories:,}) for a daily target of "
+                f"<b>{plan.target_calories:,}</b>."
+            )
+        return {
+            "title": "Your Nursing Adjustment",
+            "paragraphs": [
+                first,
+                (f"<b>Those calories are protected:</b> any deficit in your plan comes out "
+                 f"of your own maintenance needs, never out of what your body uses to make "
+                 f"milk. We also keep your target at or above "
+                 f"<b>{NURSING_MIN_CALORIES:,} calories</b>, because eating less than that "
+                 f"can reduce milk supply."),
+                ("<b>This number will come down:</b> it assumes your baby is fed mostly "
+                 "breast milk. As your baby starts solid foods (around six months) and "
+                 "nurses less, you will need fewer extra calories — tell your coach so we "
+                 "can adjust."),
+            ],
+            "provider_note": (
+                "Prepared after confirming that your healthcare provider has cleared you "
+                "for a nutrition and exercise program. Your doctor, a lactation "
+                "consultant, or a registered dietitian is the authority on your nutrition "
+                "while nursing — if their guidance differs from anything here, follow "
+                "theirs. If your milk supply or energy drops, tell them and your coach."
+            ),
+        }
+
+    return None
+
+
+DISCLAIMER_STANDARD = (
+    "This report provides general educational guidance based on evidence-based "
+    "nutrition principles. It is not medical or dietetic advice and does not replace "
+    "care from a physician or registered dietitian. Clients with medical conditions, "
+    "who are pregnant or nursing, or who take prescription medication should consult "
+    "their healthcare provider before changing their nutrition."
+)
+DISCLAIMER_LIFE_STAGE = (
+    "This report provides general educational guidance based on evidence-based "
+    "nutrition principles, including published calorie guidance for pregnancy and "
+    "breastfeeding. It is not medical or dietetic advice and does not replace care "
+    "from your physician, midwife, or a registered dietitian. If you have a medical "
+    "condition (including gestational diabetes or high blood pressure), are carrying "
+    "more than one baby, or take prescription medication, your healthcare provider "
+    "should direct your nutrition."
+)
+
+
+def disclaimer_text(plan: NutritionPlan) -> str:
+    if plan.life_stage in (LIFE_STAGE_PREGNANT, LIFE_STAGE_NURSING):
+        return DISCLAIMER_LIFE_STAGE
+    return DISCLAIMER_STANDARD
 
 
 MEMBER_GUIDE = [
@@ -407,13 +632,30 @@ MEMBER_GUIDE = [
 ]
 
 
+def _parse_date(value, fallback: datetime.date) -> datetime.date:
+    try:
+        return datetime.date.fromisoformat(value) if value else fallback
+    except (ValueError, TypeError):
+        return fallback
+
+
 def generate_pdf(profile: ClientProfile, plan: NutritionPlan,
                  trainer_name: str = "", include_member_guide: bool = True,
                  trainer_email: str = "", gym_location: str = "",
                  show_food_anchors: bool = True,
                  show_sample_day: bool = True,
-                 show_tracker: bool = True) -> io.BytesIO:
-    """Build the report and return a seek(0) BytesIO buffer."""
+                 show_tracker: bool = True,
+                 previous: Optional[dict] = None) -> io.BytesIO:
+    """Build the report and return a seek(0) BytesIO buffer.
+
+    `previous` is an optional earlier plan snapshot (see client_file.py); when
+    given, the profile shows the weight change since that plan.
+
+    The story flows continuously rather than forcing page breaks, with
+    KeepTogether guards around each block, so extra content (a pregnancy or
+    nursing explanation, long coach notes) never strands a heading or leaves
+    a nearly empty page.
+    """
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
         buffer, pagesize=letter,
@@ -425,6 +667,17 @@ def generate_pdf(profile: ClientProfile, plan: NutritionPlan,
     )
     s = _styles()
     story = []
+
+    pregnant = plan.life_stage == LIFE_STAGE_PREGNANT
+    nursing = plan.life_stage == LIFE_STAGE_NURSING
+    trimester_label = TRIMESTER_LABELS.get(plan.trimester, "")
+
+    guide_heading = ParagraphStyle(
+        "GuideHeading", parent=s["heading"], fontSize=11.5, spaceBefore=7, spaceAfter=2,
+    )
+    guide_body = ParagraphStyle(
+        "GuideBody", parent=s["body"], fontSize=9.5, leading=12.5,
+    )
 
     # ---------- Header ----------
     logo = _logo_flowable()
@@ -439,11 +692,7 @@ def generate_pdf(profile: ClientProfile, plan: NutritionPlan,
     story.append(Paragraph("Client Nutrition Report", s["title"]))
 
     # Plan date (from profile if set, else today) and computed review date
-    try:
-        plan_date = (datetime.date.fromisoformat(profile.plan_date)
-                     if profile.plan_date else datetime.date.today())
-    except (ValueError, TypeError):
-        plan_date = datetime.date.today()
+    plan_date = _parse_date(profile.plan_date, datetime.date.today())
 
     meta = f"Plan date {plan_date.strftime('%B %d, %Y')}"
     if trainer_name.strip():
@@ -458,59 +707,108 @@ def generate_pdf(profile: ClientProfile, plan: NutritionPlan,
 
     # ---------- Client details ----------
     story.append(Paragraph("Client Profile", s["heading"]))
-    goal_line = profile.primary_goal
-    if profile.primary_goal == "Fat Loss" and profile.fat_loss_type:
-        goal_line += f" — {profile.fat_loss_type} intensity"
+
+    if pregnant:
+        goal_line = "Healthy pregnancy — maintenance plus trimester needs"
+        if profile.pre_pregnancy_weight_lbs:
+            weight_line = (f"{profile.weight_lbs:g} lbs now  ·  "
+                           f"{profile.pre_pregnancy_weight_lbs:g} lbs before pregnancy")
+        else:
+            weight_line = f"{profile.weight_lbs:g} lbs"
+    else:
+        goal_line = profile.primary_goal
+        if profile.primary_goal == "Fat Loss" and profile.fat_loss_type:
+            goal_line += f" — {profile.fat_loss_type} intensity"
+        weight_line = f"{profile.weight_lbs:g} lbs → goal {profile.goal_weight_lbs:g} lbs"
 
     rows = [
         ("Name", esc(profile.client_name) if profile.client_name else "—"),
         ("Age / Gender", f"{profile.age} · {esc(profile.gender)}"),
         ("Height", profile.height_display),
-        ("Weight", f"{profile.weight_lbs:g} lbs → goal {profile.goal_weight_lbs:g} lbs"),
+        ("Weight", weight_line),
         ("Activity", esc(profile.activity_level)),
-        ("Primary Goal", esc(goal_line)),
     ]
-    if plan.timeframe:
+    if profile.life_stage_display:
+        rows.append(("Life Stage", esc(profile.life_stage_display)))
+    rows.append(("Primary Goal", esc(goal_line)))
+    if pregnant and plan.gain_range:
+        rows.append(("Recommended Gain",
+                     f"{plan.gain_range[0]}–{plan.gain_range[1]} lbs total across the pregnancy"))
+    if plan.timeframe and not plan.floor_applied:
         months, days, weeks = plan.timeframe
         rows.append(("Est. Timeframe", f"~{months} months, {days} days ({weeks:g} weeks)"))
+    if previous and previous.get("weight_lbs"):
+        prev_w = float(previous["weight_lbs"])
+        prev_date = _parse_date(previous.get("date"), plan_date)
+        change = profile.weight_lbs - prev_w
+        change_txt = "no change" if abs(change) < 0.05 else f"{change:+.1f} lbs"
+        rows.append(("Since Last Plan",
+                     f"{prev_w:g} lbs on {prev_date.strftime('%b %d, %Y')} → "
+                     f"{profile.weight_lbs:g} lbs today ({change_txt})"))
     story.append(_info_table(rows, s))
 
     # ---------- Energy ----------
     story.append(Paragraph("Daily Energy Targets", s["heading"]))
-    story.append(_metric_row([
-        ("BMR", f"{plan.bmr:.0f}"),
-        ("Est. TDEE", f"{plan.tdee}"),
-        ("Daily Target", f"{plan.target_calories}"),
-    ], s))
+    cards = [("BMR", f"{plan.bmr:.0f}"), ("Est. TDEE", f"{plan.tdee}")]
+    if pregnant:
+        cards.append((f"{trimester_label} Trimester", f"+{plan.life_stage_add}"))
+    elif nursing:
+        cards.append(("Nursing", f"+{plan.life_stage_add}"))
+    cards.append(("Daily Target", f"{plan.target_calories}"))
+    story.append(_metric_row(cards, s))
 
     delta = plan.daily_calorie_delta
-    if delta != 0:
+    energy_note = ""
+    if pregnant:
+        if plan.life_stage_add:
+            energy_note = (f"Your maintenance needs ({plan.tdee:,}) plus "
+                           f"<b>{plan.life_stage_add} calories</b> for the "
+                           f"{trimester_label} trimester.")
+        else:
+            energy_note = ("1st trimester: no additional calories are needed yet, so your "
+                           "target matches your maintenance needs.")
+    elif nursing:
+        if delta != 0:
+            word = "below" if delta < 0 else "above"
+            energy_note = (
+                f"That is <b>{abs(delta):,} calories per day {word}</b> your full daily "
+                f"needs of {plan.maintenance_calories:,} (TDEE plus {plan.life_stage_add} "
+                f"for nursing) — about <b>{abs(delta) * 7:,} calories per week</b> "
+                f"(~{abs(delta) * 7 / 3500:.2f} lbs of theoretical tissue change per week).")
+        else:
+            energy_note = (f"Your maintenance needs ({plan.tdee:,}) plus "
+                           f"<b>{plan.life_stage_add} calories</b> for milk production.")
+        if plan.floor_applied:
+            energy_note += (f" Held at the {NURSING_MIN_CALORIES:,}-calorie nursing "
+                            f"minimum to protect milk supply.")
+    elif delta != 0:
         word = "below" if delta < 0 else "above"
-        story.append(Spacer(1, 5))
-        story.append(Paragraph(
+        energy_note = (
             f"That is <b>{abs(delta):,} calories per day {word}</b> the estimated "
             f"expenditure — about <b>{abs(delta) * 7:,} calories per week</b> "
-            f"(~{abs(delta) * 7 / 3500:.2f} lbs of theoretical tissue change per week).",
-            s["small"]))
+            f"(~{abs(delta) * 7 / 3500:.2f} lbs of theoretical tissue change per week).")
+    if energy_note:
+        story.append(Spacer(1, 5))
+        story.append(Paragraph(energy_note, s["small"]))
 
     # ---------- Macros ----------
-    story.append(Paragraph("Macronutrient Targets", s["heading"]))
-    story.append(_metric_row([
-        ("Protein", f"{plan.protein_g}g"),
-        ("Fat", f"{plan.fat_g:g}g"),
-        ("Carbs", f"{plan.carb_g:g}g"),
-    ], s, accent_last=False))
-    story.append(Spacer(1, 7))
-
+    macro_block = [
+        Paragraph("Macronutrient Targets", s["heading"]),
+        _metric_row([
+            ("Protein", f"{plan.protein_g}g"),
+            ("Fat", f"{plan.fat_g:g}g"),
+            ("Carbs", f"{plan.carb_g:g}g"),
+        ], s, accent_last=False),
+        Spacer(1, 7),
+    ]
     bar = _macro_bar(plan)
     if bar:
-        story.append(bar)
-        story.append(Spacer(1, 4))
-
-    story.append(Paragraph(
+        macro_block += [bar, Spacer(1, 4)]
+    macro_block.append(Paragraph(
         f"Calories from macros: {plan.macro_calorie_total:,.0f}  •  "
         f"Protein {plan.protein_per_lb(profile.weight_lbs)}g per lb of current bodyweight",
         s["small"]))
+    story.append(KeepTogether(macro_block))
 
     # ---------- Hydration & fiber ----------
     story.append(Spacer(1, 8))
@@ -520,45 +818,55 @@ def generate_pdf(profile: ClientProfile, plan: NutritionPlan,
         f"<b>Fiber:</b> aim for about <b>{plan.fiber_g} g</b> a day. "
         f"Both support digestion, appetite control, and training performance.", s))
 
-    # ---------- Reasoning (closes page 1) ----------
+    # ---------- Reasoning ----------
     story.append(KeepTogether([
         Paragraph("Why These Numbers", s["heading"]),
         Paragraph(build_why_text(profile, plan), s["body"]),
     ]))
 
-    # ---------- PAGE 2: What this looks like on a plate ----------
-    story.append(PageBreak())
-    story.append(Paragraph("What This Looks Like on a Plate", s["heading"]))
+    # ---------- Pregnancy / nursing explanation ----------
+    stage_text = build_life_stage_text(profile, plan)
+    if stage_text:
+        para_style = ParagraphStyle("Stage", parent=s["body"], fontSize=9.5,
+                                    leading=13, spaceAfter=4)
+        block = [Paragraph(stage_text["title"], s["heading"])]
+        block += [Paragraph(text, para_style) for text in stage_text["paragraphs"]]
+        block += [Spacer(1, 2),
+                  _callout(f"<i>{stage_text['provider_note']}</i>", s)]
+        story.append(KeepTogether(block))
 
+    # ---------- What this looks like on a plate ----------
+    plate_heading = Paragraph("What This Looks Like on a Plate", s["heading"])
     if not plan.has_valid_macros:
-        story.append(Paragraph(
+        story.append(KeepTogether([plate_heading, Paragraph(
             "The current calorie target is fully accounted for by protein and fat, which "
             "leaves no room for a carbohydrate allowance. Your coach will adjust the "
-            "target or the fat/carb balance before this section applies.", s["body"]))
+            "target or the fat/carb balance before this section applies.", s["body"])]))
     else:
         meals = max(1, int(getattr(profile, "meals_per_day", 3) or 3))
         pm = plan.per_meal(meals)
-        story.append(Paragraph(
+        plate_block = [plate_heading, Paragraph(
             f"Split evenly across <b>{meals} meals</b>, each meal lands near "
             f"<b>{pm['calories']:,} cal</b> — {pm['protein_g']}g protein, "
             f"{pm['fat_g']}g fat, {pm['carb_g']}g carbs. Real meals vary; this is a "
-            f"reference point, not a rule.", s["body"]))
+            f"reference point, not a rule.", s["body"])]
 
         if show_food_anchors:
-            story.append(Spacer(1, 5))
-            story.append(KeepTogether([
+            plate_block += [
+                Spacer(1, 5),
                 _anchor_table(plan, s),
                 Spacer(1, 3),
                 Paragraph(
                     "Each column is one way to hit that macro for the whole day using a "
                     "single food. Mix and match in practice — these are yardsticks, not "
                     "meal plans.", s["small"]),
-            ]))
+            ]
+        story.append(KeepTogether(plate_block))
 
         if show_sample_day:
             sd = _sample_day_table(plan, meals, s)
             if sd:
-                story.append(Spacer(1, 10))
+                story.append(Spacer(1, 6))
                 story.append(KeepTogether([
                     Paragraph("A Sample Day", s["heading"]),
                     Paragraph(
@@ -571,71 +879,67 @@ def generate_pdf(profile: ClientProfile, plan: NutritionPlan,
 
     # ---------- Trainer notes (compact, bounded) ----------
     if profile.client_notes.strip():
-        story.append(Spacer(1, 4))
+        story.append(Spacer(1, 8))
         note = esc(profile.client_notes).replace("\n", "<br/>")
         story.append(_callout(f"<b>Coach notes:</b> {note}", s))
 
-    # ---------- Disclaimer ----------
-    story.append(Spacer(1, 7))
-    story.append(HRFlowable(width="100%", thickness=0.75, color=BORDER_GREY, spaceAfter=4))
-    story.append(Paragraph(
-        "<i>This report provides general educational guidance based on evidence-based "
-        "nutrition principles. It is not medical or dietetic advice and does not replace "
-        "care from a physician or registered dietitian. Clients with medical conditions, "
-        "who are pregnant or nursing, or who take prescription medication should consult "
-        "their healthcare provider before changing their nutrition.</i>", s["small"]))
-
-    # ---------- Member guide (continues page 2) ----------
+    # ---------- Member guide ----------
     if include_member_guide:
-        story.append(Paragraph("Understanding Your Plan", s["heading"]))
-
-        guide_heading = ParagraphStyle(
-            "GuideHeading", parent=s["heading"], fontSize=11.5,
-            spaceBefore=7, spaceAfter=2,
-        )
-        guide_body = ParagraphStyle(
-            "GuideBody", parent=s["body"], fontSize=9.5, leading=12.5,
-        )
+        first = True
         for heading, text in MEMBER_GUIDE:
-            story.append(KeepTogether([
-                Paragraph(heading, guide_heading),
-                Paragraph(text, guide_body),
-            ]))
+            entry = [Paragraph(heading, guide_heading), Paragraph(text, guide_body)]
+            if first:
+                # Keep the section title attached to its first entry.
+                entry.insert(0, Paragraph("Understanding Your Plan", s["heading"]))
+                first = False
+            story.append(KeepTogether(entry))
 
-        # ---------- Tracker ----------
-        if show_tracker:
-            story.append(KeepTogether([
-                Paragraph("Weekly Check-In", s["heading"]),
-                Paragraph(
-                    "Same day, same conditions each week — first thing in the morning, "
-                    "after using the bathroom, before eating or drinking. One weekly "
-                    "number tells you more than daily ups and downs.", guide_body),
-                Spacer(1, 5),
-                _tracker_table(plan_date, s),
-            ]))
-
-        # ---------- Contact / hand-off ----------
-        contact_bits = []
-        if trainer_name.strip():
-            contact_bits.append(f"<b>{esc(trainer_name.strip())}</b>")
-        if trainer_email.strip():
-            contact_bits.append(esc(trainer_email.strip()))
-        if gym_location.strip():
-            contact_bits.append(esc(gym_location.strip()))
-        contact_line = "  •  ".join(contact_bits) if contact_bits else "Your Burn coach"
-
-        if review_weeks:
-            review_date = plan_date + datetime.timedelta(weeks=review_weeks)
-            wk_phrase = "1 week" if review_weeks == 1 else f"{review_weeks} weeks"
-            step = (f"Let's check in around <b>{review_date.strftime('%B %d, %Y')}</b> "
-                    f"(about {wk_phrase} out) to review your numbers and adjust.")
-        else:
-            step = ("Bring your check-in numbers to your next session and we'll review "
-                    "and adjust together.")
+    # ---------- Tracker ----------
+    if show_tracker:
         story.append(KeepTogether([
-            Paragraph("Your Next Step", s["heading"]),
-            _callout(f"{step}<br/>{contact_line}", s, strong=True),
+            Paragraph("Weekly Check-In", s["heading"]),
+            Paragraph(
+                "Same day, same conditions each week — first thing in the morning, "
+                "after using the bathroom, before eating or drinking. One weekly "
+                "number tells you more than daily ups and downs.", guide_body),
+            Spacer(1, 5),
+            _tracker_table(plan_date, s),
         ]))
+
+    # ---------- Contact / hand-off ----------
+    contact_bits = []
+    if trainer_name.strip():
+        contact_bits.append(f"<b>{esc(trainer_name.strip())}</b>")
+    if trainer_email.strip():
+        contact_bits.append(esc(trainer_email.strip()))
+    if gym_location.strip():
+        contact_bits.append(esc(gym_location.strip()))
+    contact_line = "  •  ".join(contact_bits) if contact_bits else "Your Burn coach"
+
+    if review_weeks:
+        review_date = plan_date + datetime.timedelta(weeks=review_weeks)
+        wk_phrase = "1 week" if review_weeks == 1 else f"{review_weeks} weeks"
+        step = (f"Let's check in around <b>{review_date.strftime('%B %d, %Y')}</b> "
+                f"(about {wk_phrase} out) to review your numbers and adjust.")
+    else:
+        step = ("Bring your check-in numbers to your next session and we'll review "
+                "and adjust together.")
+    if pregnant:
+        if (plan.trimester or 0) < 3:
+            step += " We will also update your targets when you reach your next trimester."
+        else:
+            step += (" After your baby arrives we will rebuild your plan, including a "
+                     "nursing adjustment if you breastfeed.")
+
+    # The disclaimer travels with the final block so it can never sit alone
+    # at the top of an otherwise empty page.
+    story.append(KeepTogether([
+        Paragraph("Your Next Step", s["heading"]),
+        _callout(f"{step}<br/>{contact_line}", s, strong=True),
+        Spacer(1, 10),
+        HRFlowable(width="100%", thickness=0.75, color=BORDER_GREY, spaceAfter=4),
+        Paragraph(f"<i>{disclaimer_text(plan)}</i>", s["small"]),
+    ]))
 
     doc.build(story, onFirstPage=_page_furniture, onLaterPages=_page_furniture)
     buffer.seek(0)

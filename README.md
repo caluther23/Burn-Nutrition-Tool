@@ -1,22 +1,21 @@
 # Client Nutrition Report — Burn Boot Camp
 
-Streamlit app that generates branded, client-ready nutrition reports from
-BMR/TDEE calculations and goal-specific macro targets.
+Streamlit app that turns a client's details into calorie and macro targets and
+a branded, client-ready PDF.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `nutrition_report_app.py` | Streamlit UI (run this) |
-| `nutrition_core.py` | All formulas + data models. No UI code — testable in isolation. |
-| `pdf_report.py` | Two-page branded PDF generation |
+| `nutrition_report_app.py` | The app (run this) |
+| `nutrition_core.py` | All formulas and data models. No UI code. |
+| `pdf_report.py` | PDF generation and the shared client-facing wording |
+| `client_file.py` | Saved client file: profile + plan history |
+| `batch.py` | Batch mode: CSV in, ZIP of PDFs out |
 | `burn_boot_camp_logo.png` | Logo (must sit beside the .py files) |
-| `batch.py` | Batch mode: one CSV of clients in, a ZIP of PDFs out |
-| `profile_loader.py` | Checks an uploaded profile JSON before it reaches the form (UI helper, no formulas) |
-| `requirements.txt` | Dependencies |
-| `test_regression.py` | Proves the refactor preserves the original math |
-| `test_ui_snapshot.py` | Proves UI changes don't alter any displayed number (+ interaction checks) |
-| `ui_baseline.json` | Recorded screen output the UI test compares against |
+| `.streamlit/config.toml` | Pins the light theme |
+| `requirements.txt` | Dependencies, pinned to the versions this was tested on |
+| `test_regression.py` | Test suite (see below) |
 
 ## Run locally
 
@@ -25,128 +24,122 @@ pip install -r requirements.txt
 streamlit run nutrition_report_app.py
 ```
 
-## Deploy (Streamlit Community Cloud — free)
+## Deploy (Streamlit Community Cloud)
 
-Push all files to a GitHub repo, then at share.streamlit.io point a new app at
-`nutrition_report_app.py`. Keep the logo in the repo root next to the scripts.
+Upload every file above to the GitHub repo, keeping them in the same folder.
+`requirements.txt` pins exact versions, so the first deploy after an update
+reinstalls dependencies (2–3 minutes).
 
-## Verify the math
+## Tests
 
 ```bash
 python test_regression.py
 ```
 
-Sweeps 17,500 input combinations against the original implementations.
-Expected output: 0 mismatches on BMR, TDEE, calories, protein, and timeframe.
+Expected: zero mismatches and zero failures in every block.
+
+- 17,500 input combinations against the original formulas
+- display helpers, hydration/fiber, sample day, batch mode
+- pregnancy, nursing, protein override and the client file
 
 ---
 
-### Verify the screen
+## How the numbers are built
 
-```bash
-python test_ui_snapshot.py
-```
+Steps 1, 2 and 5 are the original calculations and are unchanged. Steps 3, 4
+and 6 only do anything when they are switched on.
 
-Runs the app headlessly for 25 client profiles and compares every metric,
-warning, error, caption, macro-bar percentage, food-anchor and sample-day line,
-and the email draft against `ui_baseline.json`. Also checks interactions:
-intensity survives a goal change, Reset keeps trainer details, bad profile
-files are sanitized, and a PDF built before an input change is never offered
-for download. Expected: 0 mismatches. Regenerate the baseline with `--update`
-only after reviewing an intended change.
+1. **BMR** — Mifflin-St Jeor → **TDEE** = BMR × activity multiplier
+2. **Goal adjustment** — Fat Loss 90 / 85 / 80% of TDEE (Low / Moderate /
+   Aggressive), Muscle Gain +10%, Recomp −5%, Maintenance 0%, Reverse Diet +5%
+3. **Pregnancy or nursing calories are added on top** (see below)
+4. **Nursing minimum** of 1,800 calories
+5. **Macros** — protein by goal rule, fat as a % of total calories from the
+   balance slider (20–40%, centered on 30%), carbs take the remainder
+6. **Protein override** (optional) — the calories freed are split evenly
+   between fat and carbs, so total calories do not move
 
----
+### Pregnancy and nursing
 
-## Calculations — UNCHANGED
+Shown only for female clients, in the **Life Stage** section.
 
-Every formula is preserved exactly:
-
-- **BMR** — Mifflin-St Jeor
-- **TDEE** — BMR × activity multiplier (1.2 / 1.375 / 1.55 / 1.725 / 1.9)
-- **Fat Loss calories** — 90% / 85% / 80% of TDEE (Low / Moderate / Aggressive)
-- **Other goals** — Muscle Gain +10%, Recomp −5%, Maintenance 0%, Reverse Diet +5%
-- **Protein** — Fat Loss: goal weight × 1.1 · Muscle Gain & Reverse Diet: current × 0.9 · Recomp & Maintenance: current × 1.0
-- **Fat** — a percentage of **total** calories (unchanged structure)
-- **Carbs** — absorb the remainder after protein and fat
-- **Timeframe** — Fat Loss 0.75 lb/wk, Muscle Gain 0.40 lb/wk
-
-## The one intentional change: slider mapping
-
-The old slider ran fat from **40% → 25%** of total calories, putting the
-centered position at **32.5%** — which silently contradicted the documented
-30% baseline in `calculate_initial_macros()`.
-
-The slider now runs **40% → 20%**, centered on **30%**:
-
-| Slider | Old fat % | New fat % |
+| | Calories added per day | Notes |
 |---|---|---|
-| 0 (all Fat) | 40.0% | 40.0% |
-| 25 | 36.3% | 35.0% |
-| **50 (center)** | **32.5%** | **30.0%** |
-| 75 | 28.8% | 25.0% |
-| 100 (all Carbs) | 25.0% | 20.0% |
+| Pregnant, 1st trimester | +0 | |
+| Pregnant, 2nd trimester | +340 | |
+| Pregnant, 3rd trimester | +450 | |
+| Nursing | +500 | assumes mostly breast milk; floor of 1,800 |
 
-Endpoints for "max fat" are identical; the center now matches the stated
-baseline and the range is symmetric. To revert, edit `BASELINE_FAT_PCT` and
-`FAT_PCT_SWING` in `nutrition_core.py`.
+These are **fixed amounts, not percentages** — the energy cost of a pregnancy
+or of making milk does not scale with the mother's size.
+
+- **Pregnancy is always maintenance + the trimester amount.** The goal selector
+  locks; fat loss, recomp, reverse diet and muscle gain are not generated.
+  `build_plan()` enforces this even if a weight-change goal is passed in.
+- **Energy needs in pregnancy are estimated from pre-pregnancy weight** when it
+  is entered, so fetal and fluid weight are not double-counted on top of the
+  trimester increase. If it is left blank, current weight is used.
+- **Goal weight and timeframe are replaced** by the recommended total weight
+  gain for her pre-pregnancy BMI: under 18.5 → 28–40 lb, 18.5–24.9 → 25–35 lb,
+  25–29.9 → 15–25 lb, 30+ → 11–20 lb (single baby).
+- **Nursing keeps every goal.** The goal adjustment is applied to TDEE first
+  and the 500 is added afterwards, so a deficit comes out of her own
+  maintenance, never out of milk production. The target never drops below 1,800.
+- **Provider clearance is required.** Until the trainer confirms she has been
+  cleared for a nutrition and exercise program, no plan is generated. Changing
+  the life-stage choice clears the confirmation.
+- The report gains a short plain-English section explaining the adjustment,
+  and a stronger disclaimer naming her OB / dietitian as the authority.
+
+Sources: Dietary Reference Intakes as published by the Academy of Nutrition and
+Dietetics (pregnancy increments), NIH/NICHD and CDC (lactation), Institute of
+Medicine 2009 guidelines used by ACOG and CDC (weight-gain ranges). All values
+live in one labeled block near the top of `nutrition_core.py`.
+
+Trainer-only flags (shown on screen, never printed): pre-pregnancy BMI of 30+
+(guidance for this group is debated), BMI under 18.5, gain above the
+recommended range, weight below pre-pregnancy weight in the 2nd/3rd trimester,
+fat loss while nursing, and the nursing floor being applied.
+
+### Protein override
+
+**Fine-tune → Set protein manually.** For clients who cannot realistically eat
+what the standard rule gives. Enter the grams; the difference is split evenly
+between fat and carbs and total calories stay exactly where they were. The
+report's reasoning text explains the adjustment. A warning appears below
+0.7 g/lb, and while pregnant or nursing the number cannot go below the protein
+RDA for that stage (1.1 / 1.3 g per kg).
 
 ---
 
-## Bug fixes
+## Tracking progress without a database
 
-1. **Email draft said "fat loss" for every client.** A Muscle Gain client
-   received text about a fat loss deficit. All explanation text is now
-   goal-aware and generated from one function shared by the app, the PDF, and
-   the email.
-2. **Hardcoded `adjustment = -0.15`** no longer exists. The adjustment is
-   derived from the actual TDEE factor, so displayed percentages can never
-   drift from the math.
-3. **Logo path was relative** — broke depending on the launch directory. Now
-   resolved relative to the script file.
-4. **Logo was stretched.** Forced to 2.2"×0.85" (2.59:1) against a native
-   1.91:1 image. Now scaled from true dimensions.
-5. **Bare `except:`** replaced with specific exception handling.
-6. **"Copy Email Body" copied nothing** — it printed a code block. Now a
-   labeled expander with Streamlit's built-in copy button.
-7. **PDF rebuilt on every slider move** even when not downloading.
-8. **Timeframe section vanished silently** for Recomp/Maintenance/Reverse.
+**Save client file** downloads a small `.json` file holding the client's
+details and a dated record of the plan. At the next session, load it from
+**Returning client?** at the top of the page, update her weight, and the
+**Progress** tab shows what changed since the last plan. Saving again adds the
+new plan to the history (one entry per date).
 
-## Additions
+Nothing is stored on a server: member details stay in the files on the
+trainer's computer. Files saved by the earlier version of the app still load.
 
-- **Low-carb warnings** at <50g and at negative values, plus advisories for
-  sub-BMR calories, protein above 1.5g/lb, and timeframes beyond 78 weeks
-- **Macro split bar** in both the app and the PDF
-- **Page 2 member education guide** — plain-English BMR, TDEE, and macro
-  explanations (toggleable in the sidebar)
-- **Save/load client profiles** as JSON
-- **Trainer name** on the report
-- **Weekly deficit/surplus** and projected target date
-- **Protein per lb** readout
-- **Print stylesheet** — hides chrome when printing the page directly
-- Escaped HTML in trainer notes, filename sanitizing, PDF metadata
+Trainer name, email and gym are kept in the page address — bookmark the page
+after filling them in and they are remembered.
 
-## Front-end refresh (UI only; no formula changes)
+## Batch mode columns
 
-- **Fat Loss Intensity** is always shown, greyed out for other goals, and keeps
-  its setting when the goal changes (it used to reset to Moderate).
-- **Loading a saved client** can no longer crash the app: out-of-range or
-  unknown values (including meals per day and check-in weeks) are corrected
-  and listed in the sidebar.
-- **Reset Form** asks first, keeps trainer name/email, gym, PDF content
-  settings and batch results, and no longer reloads the last uploaded file.
-- **Validation errors** appear right under the goal fields.
-- **PDF download** is withdrawn if any input changes after building it.
-- **Slider** reads out the fat % directly (same positions and mapping).
-- **Phones**: sidebar starts closed; metric rows, water/fiber, header and
-  height fields stay side by side.
-- Daily Target highlight, uppercase metric labels and secondary-button borders
-  now render as designed (their CSS never matched newer Streamlit markup).
-- Print button moved to `st.iframe` (Streamlit is removing
-  `st.components.v1.html`), with no scrollbar and the app's font.
+`name, age, gender, feet, inches, weight, goal_weight, activity, goal,
+intensity, meals, review, notes, life_stage, trimester, pre_pregnancy_weight,
+provider_cleared, protein_override`
+
+Order is flexible and headers are matched loosely. Rows that fail validation
+(for example a pregnancy row without `provider_cleared = yes`) are skipped with
+the reason shown.
 
 ## Safety note
 
-The disclaimer now states this is not medical or dietetic advice and directs
-clients with medical conditions, who are pregnant or nursing, or who take
-prescription medication to their healthcare provider first. Worth keeping —
-it reflects the CPT scope of practice.
+This tool gives general educational guidance. It is not medical or dietetic
+advice. Prenatal and postpartum nutrition sit at the edge of a trainer's scope
+of practice: the clearance step, the locked pregnancy goal, the nursing floor
+and the report wording are there so the app supports a provider-cleared program
+rather than replacing the provider.

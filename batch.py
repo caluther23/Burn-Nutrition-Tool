@@ -16,6 +16,7 @@ import zipfile
 
 from nutrition_core import (
     ACTIVITY_MULTIPLIERS, FAT_LOSS_INTENSITIES, GENDERS, GOALS,
+    LIFE_STAGE_NONE, LIFE_STAGE_NURSING, LIFE_STAGE_PREGNANT, PREGNANCY_GOAL,
     ClientProfile, build_plan, validate_profile,
 )
 from pdf_report import generate_pdf
@@ -52,6 +53,16 @@ COLUMN_ALIASES = {
     "mealsperday": "meals_per_day",
     "review": "review_weeks",
     "reviewweeks": "review_weeks",
+    "lifestage": "life_stage",
+    "pregnantornursing": "life_stage",
+    "trimester": "trimester",
+    "prepregnancyweight": "pre_pregnancy_weight_lbs",
+    "prepregnancyweightlbs": "pre_pregnancy_weight_lbs",
+    "providercleared": "provider_cleared",
+    "cleared": "provider_cleared",
+    "clearance": "provider_cleared",
+    "proteinoverride": "protein_override_g",
+    "proteinoverrideg": "protein_override_g",
 }
 
 # Fuzzy matching for enum-style columns so "moderate", "Fat loss", "female"
@@ -86,6 +97,15 @@ def _match_choice(value: str, options: list[str], default: str) -> str:
     return default
 
 
+def _match_life_stage(value: str) -> str:
+    v = value.strip().lower()
+    if v.startswith("preg"):
+        return LIFE_STAGE_PREGNANT
+    if v.startswith(("nurs", "breast", "lactat")):
+        return LIFE_STAGE_NURSING
+    return LIFE_STAGE_NONE
+
+
 def parse_row(raw: dict) -> ClientProfile:
     """Map one CSV row (already header-normalized) onto a ClientProfile."""
     data: dict = {}
@@ -100,11 +120,24 @@ def parse_row(raw: dict) -> ClientProfile:
                 data[field] = int(float(value))
             except ValueError:
                 pass
-        elif field in ("weight_lbs", "goal_weight_lbs"):
+        elif field in ("weight_lbs", "goal_weight_lbs", "pre_pregnancy_weight_lbs"):
             try:
                 data[field] = float(value)
             except ValueError:
                 pass
+        elif field == "trimester":
+            digits = "".join(c for c in value if c.isdigit())
+            if digits:
+                data[field] = int(digits[0])
+        elif field == "protein_override_g":
+            try:
+                data[field] = int(float(value))
+            except ValueError:
+                pass
+        elif field == "life_stage":
+            data[field] = _match_life_stage(value)
+        elif field == "provider_cleared":
+            data[field] = value.lower() in ("true", "yes", "y", "1", "cleared")
         elif field == "gender":
             data[field] = _match_choice(value, GENDERS, "Male")
         elif field == "primary_goal":
@@ -116,11 +149,22 @@ def parse_row(raw: dict) -> ClientProfile:
         else:
             data[field] = value
 
+    # A pregnancy plan is always maintenance; fill that in when the goal
+    # column was left blank. (An explicit weight-change goal is left as typed
+    # so validation can reject the row with a clear reason.)
+    if (data.get("life_stage") == LIFE_STAGE_PREGNANT
+            and data.get("gender") == "Female" and "primary_goal" not in data):
+        data["primary_goal"] = PREGNANCY_GOAL
+
     # Fat loss type only applies to Fat Loss goal
     if data.get("primary_goal") != "Fat Loss":
         data["fat_loss_type"] = None
     else:
         data.setdefault("fat_loss_type", "Moderate")
+
+    # Goals without a weight target: keep goal weight equal to current weight.
+    if data.get("primary_goal") in ("Maintenance", "Body Recomposition") and "weight_lbs" in data:
+        data.setdefault("goal_weight_lbs", data["weight_lbs"])
 
     return ClientProfile.from_dict(data)
 
@@ -180,7 +224,14 @@ def process_csv(file_bytes: bytes, *, trainer_name: str = "",
 def sample_csv_template() -> str:
     """A ready-to-fill CSV header row plus one example line."""
     header = ("name,age,gender,feet,inches,weight,goal_weight,activity,goal,"
-              "intensity,meals,review,notes")
-    example = ("Jane Doe,34,Female,5,5,168,145,Moderately Active,Fat Loss,"
-               "Moderate,4,3,Dairy sensitivity")
-    return header + "\n" + example + "\n"
+              "intensity,meals,review,notes,life_stage,trimester,"
+              "pre_pregnancy_weight,provider_cleared,protein_override")
+    examples = [
+        "Jane Doe,34,Female,5,5,168,145,Moderately Active,Fat Loss,"
+        "Moderate,4,3,Dairy sensitivity,,,,,",
+        "Mia Lopez,29,Female,5,4,158,,Lightly Active,Maintenance,"
+        ",3,3,,Pregnant,2,146,yes,",
+        "Tara Reed,33,Female,5,6,172,160,Moderately Active,Fat Loss,"
+        "Low,4,3,,Nursing,,,yes,",
+    ]
+    return header + "\n" + "\n".join(examples) + "\n"

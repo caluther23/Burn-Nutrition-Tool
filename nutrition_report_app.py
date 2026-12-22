@@ -7,26 +7,41 @@ Run:  streamlit run nutrition_report_app.py
 
 Layers:
     nutrition_core.py  -> formulas & data models (no UI)
-    pdf_report.py      -> branded PDF output
+    pdf_report.py      -> branded PDF output + shared client-facing wording
+    client_file.py     -> saved client file (profile + plan history)
+    batch.py           -> CSV in, ZIP of PDFs out
     this file          -> UI only
+
+Page flow, top to bottom:
+    1. Client            who she/he is
+    2. Life stage        pregnant / nursing branch (female clients only)
+    3. Goal & activity   locked to maintenance during pregnancy
+    4. Daily targets     the four numbers that matter, then detail in tabs
+    5. Export & share
 """
 
 from __future__ import annotations
 
 import datetime
+import html
 import json
 from pathlib import Path
 
 import streamlit as st
 
-from nutrition_core import (
-    ACTIVITY_MULTIPLIERS, FAT_LOSS_INTENSITIES, GENDERS, GOALS,
-    ClientProfile, build_plan, fat_pct_from_slider, validate_profile,
+from client_file import (
+    build_client_file, compare_snapshots, days_between, parse_client_file,
+    plan_snapshot, previous_snapshot,
 )
-from pdf_report import build_why_text, generate_pdf
-from profile_loader import (
-    AGE_RANGE, FEET_RANGE, INCHES_RANGE, MEALS_OPTIONS, REVIEW_WEEK_OPTIONS,
-    WEIGHT_RANGE, sanitize_profile,
+from nutrition_core import (
+    ACTIVITY_MULTIPLIERS, FAT_LOSS_INTENSITIES, GAIN_GOALS, GENDERS, GOALS,
+    LIFE_STAGE_NONE, LIFE_STAGE_NURSING, LIFE_STAGE_PREGNANT, LOSS_GOALS,
+    PREGNANCY_GOAL, PROTEIN_OVERRIDE_MAX_G,
+    PROTEIN_OVERRIDE_MIN_G, PROTEIN_RULES, TRIMESTER_LABELS,
+    ClientProfile, build_plan, life_stage_gate, minimum_protein_g, validate_profile,
+)
+from pdf_report import (
+    build_life_stage_text, build_why_text, disclaimer_text, generate_pdf,
 )
 
 APP_DIR = Path(__file__).resolve().parent
@@ -43,19 +58,30 @@ INK_SOFT = "#4A6472"     # secondary text (6.3:1 on white)
 WHITE = "#FFFFFF"
 
 ACTIVITY_OPTIONS = list(ACTIVITY_MULTIPLIERS.keys())
+MEAL_OPTIONS = [3, 4, 5]
+REVIEW_OPTIONS = [0, 1, 2, 3, 4, 6, 8]
+
+# Life-stage radio labels <-> stored values
+LIFE_NONE_LABEL = "Not pregnant or nursing"
+LIFE_OPTIONS = [LIFE_NONE_LABEL, LIFE_STAGE_PREGNANT, LIFE_STAGE_NURSING]
+CLEARANCE_LABEL = ("Her healthcare provider has cleared her for a nutrition and "
+                   "exercise program")
+
+# Goals where a goal weight actually drives the plan
+GOAL_WEIGHT_GOALS = LOSS_GOALS | GAIN_GOALS
 
 st.set_page_config(
     page_title="Client Nutrition Report | Burn Boot Camp",
     page_icon="💪",
     layout="centered",
-    initial_sidebar_state="auto",   # open on desktop, tucked away on phones
+    initial_sidebar_state="auto",
 )
 
 st.markdown(f"""
 <style>
     /* ---------- Base surfaces: white-dominant ---------- */
     .stApp {{ background: {WHITE}; color: {INK}; }}
-    .block-container {{ padding-top: 2.0rem; max-width: 920px; }}
+    .block-container {{ padding-top: 2.0rem; padding-bottom: 3rem; max-width: 900px; }}
 
     section[data-testid="stSidebar"] {{
         background: {WHITE};
@@ -63,10 +89,8 @@ st.markdown(f"""
     }}
 
     /* ---------- Force readable text everywhere ----------
-       Streamlit defaults to a light-on-dark palette when the viewer's OS is in
-       dark mode. .streamlit/config.toml pins the light theme; these rules are a
-       fallback so labels can never render white-on-white if that file is
-       missing. */
+       .streamlit/config.toml pins the light theme; these rules are a fallback
+       so labels can never render light-on-white if that file is missing. */
     .stApp, .stApp p, .stApp li, .stApp label, .stApp span,
     .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6,
     .stMarkdown, .stMarkdown p, .stMarkdown li,
@@ -79,22 +103,20 @@ st.markdown(f"""
     section[data-testid="stSidebar"] h3 {{
         color: {INK};
     }}
-    /* Inputs and dropdown menus */
-    input, textarea, div[data-baseweb="select"] div,
-    div[data-baseweb="popover"] li, div[data-baseweb="popover"] div {{
-        color: {INK} !important;
-    }}
+    input, textarea {{ color: {INK} !important; }}
     input::placeholder, textarea::placeholder {{
-        color: #94A9B4 !important; opacity: 1;
+        color: #516A77 !important; opacity: 1;
     }}
-    /* Captions and help text — softer, but still 6.3:1 on white */
+    /* Captions: Streamlit fades them to 60% opacity, which drops below the
+       4.5:1 contrast minimum. Keep them full strength in the softer ink. */
+    div[data-testid="stCaptionContainer"] {{ opacity: 1 !important; }}
     .stCaption, .stCaption p,
     div[data-testid="stCaptionContainer"],
     div[data-testid="stCaptionContainer"] p,
     small, .stApp small {{
         color: {INK_SOFT} !important;
     }}
-    /* Radio / checkbox / file uploader labels */
+    div[data-testid="stCaptionContainer"] strong {{ color: {INK} !important; }}
     div[data-testid="stRadio"] label, div[data-testid="stRadio"] label p,
     div[data-testid="stCheckbox"] label, div[data-testid="stCheckbox"] label p,
     div[data-testid="stFileUploader"] label,
@@ -102,262 +124,425 @@ st.markdown(f"""
     div[data-testid="stFileUploaderDropzone"] div {{
         color: {INK} !important;
     }}
-    /* Expander header + slider readouts */
     div[data-testid="stExpander"] summary,
-    div[data-testid="stExpander"] summary p,
-    .stSlider [data-testid="stTickBar"] div,
-    .stSlider div[data-baseweb="slider"] div {{
+    div[data-testid="stExpander"] summary p {{
         color: {INK} !important;
     }}
 
     /* ---------- Typography ---------- */
     .bbc-title {{
-        font-size: 2.3rem; font-weight: 800; color: {INK} !important;
+        font-size: 2.2rem; font-weight: 800; color: {INK} !important;
         letter-spacing: -0.02em; margin: 0.1rem 0 0.15rem 0; line-height: 1.12;
     }}
     .bbc-sub {{ font-size: 1.0rem; color: {INK_SOFT} !important; margin-bottom: 0.6rem; }}
 
+    /* Section label: quiet rule with a short brand-blue accent */
     .section-header {{
-        font-size: 1.15rem; font-weight: 700; color: {INK} !important;
-        margin-top: 1.7rem; margin-bottom: 0.7rem;
-        border-bottom: 3px solid {BRAND_BLUE}; padding-bottom: 0.35rem;
+        position: relative; font-size: 1.05rem; font-weight: 700;
+        color: {INK} !important; margin: 1.9rem 0 0.8rem 0; padding-bottom: 0.45rem;
+        border-bottom: 1px solid {BLUE_LINE};
+    }}
+    .section-header::after {{
+        content: ""; position: absolute; left: 0; bottom: -2px;
+        width: 46px; height: 3px; border-radius: 2px; background: {BRAND_BLUE};
+    }}
+    .section-header.major {{ font-size: 1.35rem; margin-top: 2.4rem; }}
+    .section-header .hint {{
+        font-size: 0.82rem; font-weight: 500; color: {INK_SOFT} !important;
+        margin-left: 0.5rem;
     }}
     h3, .stMarkdown h3 {{ color: {INK}; }}
 
     /* ---------- Buttons ---------- */
-    .stButton button, .stDownloadButton button, .stLinkButton>a {{
+    .stButton>button, .stDownloadButton>button, .stLinkButton>a {{
         border-radius: 8px; font-weight: 600;
     }}
-    .stDownloadButton button[kind="primary"],
-    .stButton button[kind="primary"] {{
-        background-color: {BRAND_BLUE}; color: {WHITE}; border: 1px solid {BRAND_BLUE};
+    .stDownloadButton>button[kind="primary"],
+    .stButton>button[kind="primary"] {{
+        background-color: {INK}; color: {WHITE}; border: 1px solid {INK};
     }}
-    .stDownloadButton button[kind="primary"]:hover,
-    .stButton button[kind="primary"]:hover {{
-        background-color: {BLUE_DARK}; border-color: {BLUE_DARK}; color: {WHITE};
+    .stDownloadButton>button[kind="primary"] p,
+    .stButton>button[kind="primary"] p {{ color: {WHITE} !important; }}
+    .stDownloadButton>button[kind="primary"]:hover,
+    .stButton>button[kind="primary"]:hover {{
+        background-color: #0F5273; border-color: #0F5273; color: {WHITE};
     }}
-    .stButton button[kind="secondary"],
-    .stDownloadButton button[kind="secondary"] {{
+    .stButton>button[kind="secondary"],
+    .stDownloadButton>button[kind="secondary"] {{
         background-color: {WHITE}; color: {INK}; border: 1.5px solid {BLUE_LINE};
     }}
-    .stButton button[kind="secondary"]:hover,
-    .stDownloadButton button[kind="secondary"]:hover {{
-        border-color: {BRAND_BLUE}; color: {BRAND_BLUE}; background-color: {BLUE_TINT};
+    .stButton>button[kind="secondary"]:hover,
+    .stDownloadButton>button[kind="secondary"]:hover {{
+        border-color: {BRAND_BLUE}; color: {INK}; background-color: {BLUE_TINT};
     }}
     .stLinkButton>a {{
         background-color: {WHITE} !important; color: {INK} !important;
         border: 1.5px solid {BLUE_LINE} !important;
     }}
     .stLinkButton>a:hover {{
-        border-color: {BRAND_BLUE} !important; color: {BRAND_BLUE} !important;
-        background-color: {BLUE_TINT} !important;
+        border-color: {BRAND_BLUE} !important; background-color: {BLUE_TINT} !important;
     }}
+    .bbc-print-btn {{
+        width: 100%; min-height: 40px; border-radius: 8px; cursor: pointer;
+        font: inherit; font-size: 14px; font-weight: 400; color: {INK};
+        background: {WHITE}; border: 1px solid {BLUE_LINE}; padding: 0.25rem 0.75rem;
+    }}
+    .bbc-print-btn:hover {{ border-color: {BRAND_BLUE}; background: {BLUE_TINT}; }}
+    .bbc-print-btn:focus-visible {{ outline: 2px solid {BRAND_BLUE}; outline-offset: 2px; }}
 
-    /* ---------- Metric cards ---------- */
-    div[data-testid="stMetric"] {{
+    /* ---------- Headline numbers ---------- */
+    .bbc-hero {{
+        display: grid; grid-template-columns: 1.25fr 1fr 1fr 1fr;
+        gap: 0.7rem; margin: 0.2rem 0 0.7rem 0;
+    }}
+    .bbc-stat {{
         background: {WHITE}; border: 1.5px solid {BLUE_LINE};
-        border-radius: 10px; padding: 0.8rem 0.9rem;
+        border-top: 4px solid {BLUE_LINE}; border-radius: 12px;
+        padding: 0.8rem 1rem 0.75rem 1rem; min-width: 0;
     }}
-    div[data-testid="stMetricValue"] {{ font-size: 1.5rem; color: {INK}; }}
-    [data-testid="stMetricLabel"] p {{
-        font-size: 0.76rem; font-weight: 700; text-transform: uppercase;
-        letter-spacing: 0.05em; color: {INK_SOFT};
+    .bbc-stat .lbl {{
+        font-size: 0.72rem; font-weight: 700; letter-spacing: 0.06em;
+        text-transform: uppercase; color: {INK_SOFT};
     }}
-    /* Emphasis for the Daily Target card (3rd metric in the energy row).
-       Brand blue on white is only 2.48:1, so blue is used as a border and
-       tint rather than a text background — numbers stay dark and legible. */
-    .st-key-energy_row div[data-testid="stColumn"]:nth-child(3)
-        div[data-testid="stMetric"] {{
-        background: {BLUE_TINT};
-        border: 2.5px solid {BRAND_BLUE};
+    .bbc-stat .val {{
+        font-size: 1.95rem; font-weight: 800; color: {INK};
+        line-height: 1.15; letter-spacing: -0.01em; margin-top: 0.1rem;
     }}
-    div[data-testid="stMetricDelta"] svg {{ display: none; }}
-    div[data-testid="stMetricDelta"] {{
-        background: transparent !important;
-        color: {INK_SOFT} !important;
-        font-weight: 600;
-    }}
-
-    /* ---------- Inputs ---------- */
-    div[data-baseweb="input"] > div, div[data-baseweb="select"] > div,
-    div[data-baseweb="textarea"] > div {{
-        border-color: {BLUE_LINE} !important; background-color: {WHITE} !important;
-    }}
-    div[data-baseweb="input"] > div:focus-within,
-    div[data-baseweb="select"] > div:focus-within,
-    div[data-baseweb="textarea"] > div:focus-within {{
-        border-color: {BRAND_BLUE} !important; box-shadow: 0 0 0 1px {BRAND_BLUE} !important;
-    }}
-    .stSlider [data-baseweb="slider"] [role="slider"] {{
-        background-color: {BRAND_BLUE} !important;
+    .bbc-stat .val .unit {{ font-size: 1.05rem; font-weight: 700; color: {INK}; margin-left: 1px; }}
+    .bbc-stat .sub {{ font-size: 0.8rem; color: {INK_SOFT}; margin-top: 0.15rem; }}
+    .bbc-stat.accent {{ background: {INK}; border-color: {INK}; }}
+    .bbc-stat.accent .lbl {{ color: {BLUE_LINE}; }}
+    .bbc-stat.accent .val, .bbc-stat.accent .val .unit {{ color: {WHITE}; }}
+    .bbc-stat.accent .sub {{ color: #D9F2FB; }}
+    .bbc-stat.protein {{ border-top-color: {INK}; }}
+    .bbc-stat.fat {{ border-top-color: {BRAND_BLUE}; }}
+    .bbc-stat.carb {{ border-top-color: #8FDBF2; }}
+    .bbc-stat.bad .val {{ color: #B42318; }}
+    @media (max-width: 640px) {{
+        .bbc-hero {{ grid-template-columns: 1fr 1fr; }}
+        .block-container {{ padding-top: 3.4rem; }}
+        .bbc-title {{ font-size: 1.75rem; }}
+        .st-key-header_logo {{ display: none; }}   /* the sidebar already shows it */
+        [data-testid="stTabs"] [role="tablist"] {{ gap: 0.7rem !important; }}
+        [data-testid="stTab"] p {{ font-size: 0.84rem !important; }}
     }}
 
-    /* ---------- Callouts ---------- */
-    .bbc-card {{
-        background: {BLUE_TINT}; border: 1px solid {BLUE_LINE};
-        border-left: 4px solid {BRAND_BLUE}; border-radius: 8px;
-        padding: 0.8rem 1rem; font-size: 0.93rem;
-        margin: 0.5rem 0 0.2rem 0;
-    }}
-    .bbc-card, .bbc-card p, .bbc-card strong {{ color: {INK} !important; }}
-    .disclaimer, .disclaimer strong {{ color: {INK_SOFT} !important; }}
     .macro-bar {{
-        display: flex; width: 100%; height: 34px; border-radius: 7px;
-        overflow: hidden; margin: 0.5rem 0 0.35rem 0;
-        font-size: 0.78rem; font-weight: 700; border: 1px solid {BLUE_LINE};
+        display: flex; width: 100%; height: 30px; border-radius: 7px;
+        overflow: hidden; margin: 0.1rem 0 0.75rem 0;
+        font-size: 0.76rem; font-weight: 700; border: 1px solid {BLUE_LINE};
     }}
     .macro-seg {{
         display: flex; align-items: center; justify-content: center;
         white-space: nowrap; overflow: hidden;
     }}
-    .slider-ends {{
-        display: flex; justify-content: space-between;
-        font-weight: 700; margin-bottom: -0.4rem;
-    }}
-    .disclaimer {{
-        font-size: 0.83rem; font-style: italic;
-        border-left: 3px solid {BLUE_LINE}; padding: 0.5rem 0 0.5rem 0.85rem;
-        margin-top: 1.4rem;
-    }}
-    hr {{ border-color: {BLUE_LINE}; }}
 
-    /* ---------- Phones ---------- */
-    /* These rows stay side by side on phones instead of stacking one per line:
-       header (title + logo), height (ft + in), and the metric rows. */
-    .st-key-app_header div[data-testid="stHorizontalBlock"],
-    .st-key-height_row div[data-testid="stHorizontalBlock"],
-    .st-key-energy_row div[data-testid="stHorizontalBlock"],
-    .st-key-macro_row div[data-testid="stHorizontalBlock"],
-    .st-key-hydration_row div[data-testid="stHorizontalBlock"],
-    .st-key-progress_row div[data-testid="stHorizontalBlock"] {{
-        flex-wrap: nowrap; gap: 0.5rem;
+    /* Supporting facts, kept quiet */
+    .bbc-chips {{ display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0 0 0.9rem 0; }}
+    .bbc-chip {{
+        font-size: 0.8rem; padding: 0.24rem 0.7rem; border-radius: 999px;
+        background: {BLUE_TINT}; border: 1px solid {BLUE_LINE}; color: {INK};
+        white-space: nowrap;
     }}
-    .st-key-app_header div[data-testid="stColumn"],
-    .st-key-height_row div[data-testid="stColumn"],
-    .st-key-energy_row div[data-testid="stColumn"],
-    .st-key-macro_row div[data-testid="stColumn"],
-    .st-key-hydration_row div[data-testid="stColumn"],
-    .st-key-progress_row div[data-testid="stColumn"] {{
-        min-width: 0;
+    .bbc-chip .k {{ color: {INK_SOFT}; margin-right: 0.3rem; }}
+    .bbc-chip .v {{ color: {INK}; font-weight: 700; }}
+
+    /* ---------- Cards & notes ---------- */
+    .bbc-card {{
+        background: {BLUE_TINT}; border: 1px solid {BLUE_LINE};
+        border-left: 4px solid {BRAND_BLUE}; border-radius: 8px;
+        padding: 0.8rem 1rem; font-size: 0.93rem; margin: 0.5rem 0 0.2rem 0;
     }}
-    @media (max-width: 640px) {{
-        /* 3.75rem clears Streamlit's fixed top bar (sidebar toggle). */
-        .block-container {{ padding: 3.75rem 1rem 2rem 1rem; }}
-        .bbc-title {{ font-size: 1.55rem; }}
-        .bbc-sub {{ font-size: 0.88rem; }}
-        .section-header {{ margin-top: 1.2rem; }}
-        div[data-testid="stMetric"] {{ padding: 0.55rem 0.5rem; }}
-        div[data-testid="stMetricValue"] {{ font-size: 1.1rem; }}
-        [data-testid="stMetricLabel"] p {{ font-size: 0.62rem; letter-spacing: 0.02em; }}
-        [data-testid="stMetricLabel"], [data-testid="stMetricLabel"] *,
-        [data-testid="stMetricDelta"], [data-testid="stMetricDelta"] * {{
-            white-space: normal !important; overflow: visible !important;
-        }}
-        div[data-testid="stMetricDelta"] {{ font-size: 0.7rem; }}
-        .macro-bar {{ font-size: 0.68rem; }}
-        .macro-seg {{ text-overflow: ellipsis; padding: 0 2px; }}
+    .bbc-card, .bbc-card p, .bbc-card strong {{ color: {INK} !important; }}
+    .bbc-prose p {{ font-size: 0.92rem; line-height: 1.55; margin: 0 0 0.6rem 0; color: {INK}; }}
+    .bbc-prose p b {{ color: {INK}; }}
+    .bbc-prose p.note {{
+        font-size: 0.82rem; color: {INK_SOFT} !important; font-style: italic;
+        border-top: 1px solid {BLUE_LINE}; padding-top: 0.6rem; margin: 0.2rem 0 0 0;
     }}
+    .bbc-gate {{
+        border: 1.5px dashed {BLUE_LINE}; border-radius: 12px; background: #FAFDFF;
+        padding: 1.4rem 1.2rem; text-align: center; margin-top: 1.8rem;
+        color: {INK}; font-size: 0.97rem;
+    }}
+    .bbc-gate .t {{ font-weight: 700; font-size: 1.05rem; margin-bottom: 0.25rem; color: {INK}; }}
+    .bbc-gate .d {{ color: {INK_SOFT}; }}
+    .disclaimer {{
+        font-size: 0.8rem; color: {INK_SOFT} !important; font-style: italic;
+        border-top: 1px solid {BLUE_LINE}; padding-top: 0.8rem; margin-top: 2.2rem;
+    }}
+    .disclaimer strong {{ color: {INK_SOFT} !important; }}
+    .bbc-table {{ width: 100%; border-collapse: collapse; font-size: 0.88rem; margin: 0.3rem 0 0.4rem 0; }}
+    .bbc-table th {{
+        text-align: left; font-size: 0.72rem; letter-spacing: 0.05em; text-transform: uppercase;
+        color: {INK_SOFT}; font-weight: 700; padding: 0.35rem 0.6rem;
+        border-bottom: 1.5px solid {BLUE_LINE};
+    }}
+    .bbc-table td {{ padding: 0.45rem 0.6rem; border-bottom: 1px solid #E3F4FA; color: {INK}; }}
+    .bbc-table td.num, .bbc-table th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+    .bbc-table td .idea {{ color: {INK_SOFT}; }}
+    .bbc-table th, .bbc-table td {{
+        border-left: none !important; border-right: none !important; border-top: none !important;
+    }}
+    .bbc-table tr:last-child td {{ border-bottom: none; }}
+
+    /* ---------- Metric cards (Progress tab) ---------- */
+    div[data-testid="stMetric"] {{
+        background: {WHITE}; border: 1.5px solid {BLUE_LINE};
+        border-radius: 10px; padding: 0.7rem 0.9rem;
+    }}
+    div[data-testid="stMetricValue"], div[data-testid="stMetricValue"] p {{
+        font-size: 1.35rem !important; font-weight: 700; color: {INK};
+    }}
+    div[data-testid="stMetricLabel"] p {{
+        font-size: 0.72rem !important; font-weight: 700; text-transform: uppercase;
+        letter-spacing: 0.05em; color: {INK_SOFT} !important;
+    }}
+    div[data-testid="stMetricDelta"] p {{ font-size: 0.85rem !important; }}
+    div[data-testid="stMetricDelta"] svg {{ display: none; }}
+    div[data-testid="stMetricDelta"],
+    div[data-testid="stMetricDelta"] * {{
+        background: transparent !important; color: {INK_SOFT} !important; font-weight: 600;
+    }}
+
+    /* ---------- Sliders ---------- */
+    /* The value above the thumb is drawn in brand blue (2.5:1 on white). */
+    [data-testid="stSliderThumbValue"] {{ color: {INK} !important; font-weight: 600; }}
+    /* On the balance slider the raw 0-100 position means nothing to a trainer;
+       the caption underneath states the resulting fat percentage instead. */
+    .st-key-balance_slider [data-testid="stSliderThumbValue"] {{ display: none; }}
+    .bbc-ends {{
+        display: flex; justify-content: space-between; font-size: 0.85rem;
+        color: {INK_SOFT}; margin: 0.1rem 0 -0.6rem 0;
+    }}
+    .bbc-ends span {{ color: {INK_SOFT}; }}
+
+    /* ---------- Tabs ---------- */
+    [data-testid="stTabs"] [role="tablist"] {{ gap: 1.4rem; }}
+    [data-testid="stTab"] p {{
+        font-weight: 600; font-size: 0.97rem; color: {INK_SOFT} !important;
+    }}
+    [data-testid="stTab"][aria-selected="true"] p {{ color: {INK} !important; }}
+    [data-testid="stTabs"] [role="tabpanel"] {{ padding-top: 0.6rem; }}
+    [data-testid="stTabs"] [role="tabpanel"] [data-testid="stMarkdownContainer"] p {{
+        font-size: 0.95rem;
+    }}
+
+    /* ---------- Alerts: same quiet type size as the rest of the page ---------- */
+    [data-testid="stAlert"] p, [data-testid="stAlert"] li {{
+        font-size: 0.92rem; line-height: 1.5;
+    }}
+
+    hr {{ border-color: {BLUE_LINE}; }}
 
     /* ---------- Print ---------- */
     @media print {{
         section[data-testid="stSidebar"], [data-testid="stToolbar"], header,
-        .stButton, .stDownloadButton, .stLinkButton, .stPopover, .st-key-print_button,
-        .no-print {{ display: none !important; }}
+        .stButton, .stDownloadButton, .stLinkButton, .bbc-print-btn, .no-print,
+        [data-testid="stFileUploader"] {{ display: none !important; }}
         .block-container {{ max-width: 100% !important; padding-top: 0 !important; }}
-        div[data-testid="stMetric"] {{ break-inside: avoid; }}
+        .bbc-stat {{ break-inside: avoid; }}
     }}
 </style>
 """, unsafe_allow_html=True)
 
 
 # ============================================================
-#  STATE HELPERS
+#  STATE
 # ============================================================
 
-# Input widgets are keyed "in_<ClientProfile field>" and seeded from the
-# ClientProfile defaults, so the form and the data model can never disagree.
-# meals_per_day / review_weeks are hand-off widgets keyed without the prefix;
-# plan_date is derived at render time and has no widget.
-UNPREFIXED_FIELDS = {"meals_per_day", "review_weeks"}
-_profile_defaults = ClientProfile().to_dict()
-WIDGET_DEFAULTS = {
-    (k if k in UNPREFIXED_FIELDS else f"in_{k}"): v
-    for k, v in _profile_defaults.items() if k != "plan_date"
+# Client inputs. Everything here is cleared by "Start a new client".
+CLIENT_DEFAULTS = {
+    "in_client_name": "",
+    "in_age": 30,
+    "in_gender": "Male",
+    "in_feet": 5,
+    "in_inches": 8,
+    "in_weight_lbs": 180.0,
+    "in_goal_weight_lbs": 160.0,
+    "in_activity_level": ACTIVITY_OPTIONS[2],
+    "in_primary_goal": "Fat Loss",
+    "in_fat_loss_type": "Moderate",
+    "in_client_notes": "",
+    "in_life_stage": LIFE_NONE_LABEL,
+    "in_cleared_pregnant": False,
+    "in_cleared_nursing": False,
+    "in_protein_override_on": False,
+    "meals_per_day": 3,
+    "review_weeks": 3,
+    "fat_carb_slider": 50,
 }
-WIDGET_DEFAULTS["fat_carb_slider"] = 50   # centered = 30% fat (see nutrition_core)
+# Client keys with no standing default (seeded only when relevant).
+CLIENT_OPTIONAL_KEYS = ["in_trimester", "in_pre_pregnancy_weight", "in_protein_override_g"]
+# Other per-client session data.
+CLIENT_SESSION_KEYS = ["client_history", "_loaded_token", "_loaded_summary",
+                       "_pdf_fingerprint", "_pdf_bytes", "_life_stage_seen"]
 
-for _key, _default in WIDGET_DEFAULTS.items():
+# Trainer details live in the page URL so a bookmark remembers them.
+TRAINER_PARAMS = {"trainer_name": "trainer", "trainer_email": "email", "gym_location": "gym"}
+
+if "_initialized" not in st.session_state:
+    st.session_state["_initialized"] = True
+    st.session_state["_uploader_nonce"] = 0
+    for _key, _param in TRAINER_PARAMS.items():
+        st.session_state[_key] = str(st.query_params.get(_param, ""))[:120]
+
+# Streamlit forgets a widget's value on any run where that widget is not
+# drawn. Several of ours are skipped whenever the page stops early (missing
+# trimester, unconfirmed clearance, a validation error) or are hidden by the
+# chosen goal. Re-assigning their values at the top of every run keeps them
+# alive, so the fat/carb balance, meals, review date, protein override and goal
+# settings survive those moments instead of silently resetting.
+KEEP_ALIVE_KEYS = [
+    "fat_carb_slider", "meals_per_day", "review_weeks",
+    "in_protein_override_on", "in_protein_override_g",
+    "in_primary_goal", "in_fat_loss_type", "in_goal_weight_lbs",
+]
+for _key in KEEP_ALIVE_KEYS:
+    if _key in st.session_state:
+        try:
+            st.session_state[_key] = st.session_state[_key]
+        except KeyError:
+            st.session_state.pop(_key, None)
+
+for _key, _default in CLIENT_DEFAULTS.items():
     st.session_state.setdefault(_key, _default)
 
+# A manual protein number only exists while the override is switched on.
+if not st.session_state.get("in_protein_override_on"):
+    st.session_state.pop("in_protein_override_g", None)
 
-# The uploader's key includes a counter. Bumping it on reset gives a fresh,
-# empty uploader; otherwise the old file stays attached and gets reloaded.
-st.session_state.setdefault("_uploader_nonce", 0)
-LOAD_MESSAGE_KEYS = ("_load_ok", "_load_notes", "_load_error")
+# Life stage only applies to female clients, and its details never carry over:
+# whenever the choice changes, the trimester, pre-pregnancy weight and provider
+# clearance are cleared so they must be entered and confirmed afresh. This is
+# done explicitly rather than left to Streamlit's own widget clean-up, which
+# does not run on a page that stopped early.
+if st.session_state.get("in_gender") != "Female":
+    st.session_state["in_life_stage"] = LIFE_NONE_LABEL
+_stage_now = st.session_state["in_life_stage"]
+if st.session_state.get("_life_stage_seen") != _stage_now:
+    for _key in ("in_trimester", "in_pre_pregnancy_weight"):
+        st.session_state.pop(_key, None)
+    st.session_state["in_cleared_pregnant"] = False
+    st.session_state["in_cleared_nursing"] = False
+    st.session_state["_life_stage_seen"] = _stage_now
 
-# Cleared by Reset. Trainer/gym details, PDF content toggles and batch results
-# are kept: they carry across clients.
-CLIENT_STATE_KEYS = (*WIDGET_DEFAULTS, "pdf_bytes", "pdf_inputs", *LOAD_MESSAGE_KEYS)
 
-
-def reset_client() -> None:
-    for key in CLIENT_STATE_KEYS:
+def start_new_client() -> None:
+    """Clear the client, keep the trainer's own settings."""
+    for key in list(CLIENT_DEFAULTS) + CLIENT_OPTIONAL_KEYS + CLIENT_SESSION_KEYS:
         st.session_state.pop(key, None)
-    st.session_state["_uploader_nonce"] += 1
+    # A fresh key gives the file uploader a clean slate.
+    st.session_state["_uploader_nonce"] = st.session_state.get("_uploader_nonce", 0) + 1
 
 
-def load_uploaded_profile(uploader_key: str) -> None:
-    """on_change callback: runs before the script, so widget keys are writable."""
-    for key in LOAD_MESSAGE_KEYS:
-        st.session_state.pop(key, None)
-    uploaded = st.session_state.get(uploader_key)
-    if uploaded is None:   # file removed with the x
-        return
+def _clamp(value, low, high, fallback):
     try:
-        values, notes = sanitize_profile(json.load(uploaded))
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
-        st.session_state["_load_error"] = f"Could not read that file: {exc}"
-        return
-    for field, value in values.items():
-        st.session_state[field if field in UNPREFIXED_FIELDS else f"in_{field}"] = value
-    st.session_state.pop("pdf_bytes", None)
-    st.session_state["_load_ok"] = values["client_name"] or "client"
-    st.session_state["_load_notes"] = notes
+        return max(low, min(high, type(fallback)(value)))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def apply_profile_to_widgets(profile: ClientProfile) -> None:
+    """Push a loaded profile into the live input widgets.
+
+    Every value is checked against what its widget accepts, so a hand-edited
+    file can never put a widget into an invalid state.
+    """
+    ss = st.session_state
+    ss["in_client_name"] = str(profile.client_name or "")
+    ss["in_age"] = _clamp(profile.age, 16, 90, 30)
+    ss["in_gender"] = profile.gender if profile.gender in GENDERS else "Male"
+    ss["in_feet"] = _clamp(profile.feet, 4, 7, 5)
+    ss["in_inches"] = _clamp(profile.inches, 0, 11, 8)
+    ss["in_weight_lbs"] = _clamp(profile.weight_lbs, 80.0, 500.0, 180.0)
+    ss["in_goal_weight_lbs"] = _clamp(profile.goal_weight_lbs, 80.0, 500.0, 160.0)
+    ss["in_activity_level"] = (profile.activity_level
+                               if profile.activity_level in ACTIVITY_OPTIONS
+                               else ACTIVITY_OPTIONS[2])
+    ss["in_primary_goal"] = profile.primary_goal if profile.primary_goal in GOALS else "Fat Loss"
+    ss["in_fat_loss_type"] = (profile.fat_loss_type
+                              if profile.fat_loss_type in FAT_LOSS_INTENSITIES else "Moderate")
+    ss["in_client_notes"] = str(profile.client_notes or "")
+    ss["meals_per_day"] = profile.meals_per_day if profile.meals_per_day in MEAL_OPTIONS else 3
+    ss["review_weeks"] = profile.review_weeks if profile.review_weeks in REVIEW_OPTIONS else 3
+    ss["fat_carb_slider"] = int(round(_clamp(profile.fat_carb_balance, 0, 100, 50) / 5) * 5)
+
+    # Life stage: only what applies to this client is restored.
+    stage = profile.effective_life_stage
+    ss["in_life_stage"] = stage if stage != LIFE_STAGE_NONE else LIFE_NONE_LABEL
+    ss["_life_stage_seen"] = ss["in_life_stage"]   # loaded details are kept, not reset
+    ss["in_cleared_pregnant"] = bool(stage == LIFE_STAGE_PREGNANT and profile.provider_cleared)
+    ss["in_cleared_nursing"] = bool(stage == LIFE_STAGE_NURSING and profile.provider_cleared)
+    for key in ("in_trimester", "in_pre_pregnancy_weight"):
+        ss.pop(key, None)
+    if stage == LIFE_STAGE_PREGNANT:
+        if profile.trimester in TRIMESTER_LABELS:
+            ss["in_trimester"] = profile.trimester
+        if profile.pre_pregnancy_weight_lbs:
+            ss["in_pre_pregnancy_weight"] = _clamp(
+                profile.pre_pregnancy_weight_lbs, 80.0, 500.0, 150.0)
+
+    # Protein override
+    ss.pop("in_protein_override_g", None)
+    ss["in_protein_override_on"] = bool(profile.protein_override_g)
+    if profile.protein_override_g:
+        ss["in_protein_override_g"] = _clamp(
+            profile.protein_override_g, PROTEIN_OVERRIDE_MIN_G, PROTEIN_OVERRIDE_MAX_G, 150)
+
+
+def section(title: str, hint: str = "", major: bool = False) -> None:
+    hint_html = f'<span class="hint">{html.escape(hint)}</span>' if hint else ""
+    cls = "section-header major" if major else "section-header"
+    st.markdown(f'<div class="{cls}">{html.escape(title)}{hint_html}</div>',
+                unsafe_allow_html=True)
 
 
 def card(text: str) -> None:
     st.markdown(f'<div class="bbc-card">{text}</div>', unsafe_allow_html=True)
 
 
-def section(title: str, extra_html: str = "") -> None:
-    st.markdown(f'<div class="section-header">{title}</div>{extra_html}',
-                unsafe_allow_html=True)
+def md(text: str) -> str:
+    """Shared wording uses <b> tags; convert for Streamlit Markdown."""
+    return text.replace("<b>", "**").replace("</b>", "**")
+
+
+def plain(text: str) -> str:
+    return text.replace("<b>", "").replace("</b>", "")
 
 
 def _batch_template() -> str:
-    """CSV template for batch mode (delegates to the batch module)."""
     from batch import sample_csv_template
     return sample_csv_template()
 
 
 # ============================================================
-#  SIDEBAR
+#  SIDEBAR — trainer settings and report options
 # ============================================================
 
 with st.sidebar:
+    if LOGO_PATH.exists():
+        st.image(str(LOGO_PATH), width="stretch")
+
     st.markdown("### Trainer & Gym")
-    st.text_input("Trainer name", key="trainer_name",
-                  placeholder="e.g., Colby Reid, CPT")
-    st.text_input("Trainer email", key="trainer_email",
-                  placeholder="colby@burnbootcamp.com")
+    st.text_input("Trainer name", key="trainer_name", placeholder="e.g., Colby Reid, CPT")
+    st.text_input("Trainer email", key="trainer_email", placeholder="colby@burnbootcamp.com")
     st.text_input("Gym location", key="gym_location",
-                  placeholder="Burn Boot Camp — Marietta/Sprayberry")
-    st.caption("These appear in the contact block on the report's final page. "
-               "Set once — they carry across every client.")
+                  placeholder="Burn Boot Camp — Sprayberry/Marietta")
+    st.caption("Shown in the contact block on the report. **Bookmark this page** after "
+               "filling these in and they will be remembered next time.")
+
+    # Mirror the trainer details into the URL so a bookmark restores them.
+    for _key, _param in TRAINER_PARAMS.items():
+        _value = str(st.session_state.get(_key, "")).strip()
+        if _value:
+            st.query_params[_param] = _value
+        elif _param in st.query_params:
+            del st.query_params[_param]
 
     st.markdown("### PDF Content")
     include_guide = st.checkbox(
-        "Member education page", value=True,
+        "Member education guide", value=True,
         help="Plain-English guide to BMR, TDEE, and each macro.",
     )
     show_anchors = st.checkbox(
@@ -408,7 +593,7 @@ with st.sidebar:
             for r in results:
                 icon = {"ok": "✅", "skipped": "⚠️", "error": "❌"}.get(r["status"], "•")
                 st.caption(f"{icon} Row {r['row']} — {r['name']}: {r['detail']}")
-            if st.session_state.get("batch_zip"):
+            if ok and st.session_state.get("batch_zip"):
                 st.download_button(
                     "⬇️ Download all PDFs (ZIP)", data=st.session_state["batch_zip"],
                     file_name="nutrition_reports.zip", mime="application/zip",
@@ -416,23 +601,9 @@ with st.sidebar:
                 )
 
     st.divider()
-    st.markdown("### Load a Saved Client")
-    uploader_key = f"profile_upload_{st.session_state['_uploader_nonce']}"
-    st.file_uploader("Client profile (.json)", type=["json"],
-                     label_visibility="collapsed", key=uploader_key,
-                     on_change=load_uploaded_profile, args=(uploader_key,))
-    if st.session_state.get("_load_error"):
-        st.error(st.session_state["_load_error"])
-    if st.session_state.get("_load_ok"):
-        st.success(f"Loaded {st.session_state['_load_ok']}.")
-    if st.session_state.get("_load_notes"):
-        st.warning("Some values were adjusted to fit the form:" + chr(10) * 2
-                   + chr(10).join(f"- {n}" for n in st.session_state["_load_notes"]))
-
-    st.divider()
     st.caption(
-        "Reports are generated in your browser session. Nothing is stored on a server. "
-        "Refreshing the page clears all client data."
+        "Nothing is stored on a server. Client details live only in this browser "
+        "session and in the client files you save to your own computer."
     )
 
 
@@ -440,166 +611,273 @@ with st.sidebar:
 #  HEADER
 # ============================================================
 
-with st.container(key="app_header"):
-    head_l, head_r = st.columns([3, 1], vertical_alignment="center")
+head_l, head_r = st.columns([3, 1], vertical_alignment="center")
 with head_l:
     st.markdown('<div class="bbc-title">Client Nutrition Report</div>', unsafe_allow_html=True)
     st.markdown('<div class="bbc-sub">Evidence-based calorie and macronutrient planning</div>',
                 unsafe_allow_html=True)
-with head_r:
+with head_r, st.container(key="header_logo"):
     if LOGO_PATH.exists():
         st.image(str(LOGO_PATH), width="stretch")
 
-st.markdown(
-    f'<hr style="border:none;border-top:3px solid {BRAND_BLUE};'
-    f'margin:0.2rem 0 0.4rem 0;">', unsafe_allow_html=True)
-
-
-# ============================================================
-#  INPUTS  (live-reactive — no form, so the UI adapts as you type)
-# ============================================================
-
-section("Client Information")
-
-st.text_input("Client Name (First & Last)", key="in_client_name",
-              placeholder="e.g., John Smith")
-
-col1, col2 = st.columns(2)
-with col1:
-    st.number_input("Age", *AGE_RANGE, key="in_age", step=1)
-    st.selectbox("Gender", GENDERS, key="in_gender")
-    st.markdown("**Height**")
-    with st.container(key="height_row"):
-        h1, h2 = st.columns(2)
-    with h1:
-        st.number_input("Feet", *FEET_RANGE, key="in_feet", step=1)
-    with h2:
-        st.number_input("Inches", *INCHES_RANGE, key="in_inches", step=1)
-
-with col2:
-    st.number_input("Current Weight (lbs)", *WEIGHT_RANGE, key="in_weight_lbs",
-                    step=0.1, format="%.1f")
-    st.number_input("Goal Weight (lbs)", *WEIGHT_RANGE, key="in_goal_weight_lbs",
-                    step=0.1, format="%.1f")
-    st.selectbox("Activity Level", ACTIVITY_OPTIONS, key="in_activity_level")
-
-# --- Goal + intensity ---
-# Intensity is ALWAYS rendered (disabled unless Fat Loss). A widget that skips a
-# run loses its state in Streamlit, which used to reset it to Moderate and shift
-# the layout whenever the goal changed. The profile below still passes None for
-# non-Fat-Loss goals, so the math is unaffected.
-goal_col, intensity_col = st.columns(2)
-with goal_col:
-    st.selectbox("Primary Goal", GOALS, key="in_primary_goal")
-
-selected_goal = st.session_state["in_primary_goal"]
-is_fat_loss = selected_goal == "Fat Loss"
-
-with intensity_col:
-    st.selectbox(
-        "Fat Loss Intensity", FAT_LOSS_INTENSITIES, key="in_fat_loss_type",
-        disabled=not is_fat_loss,
-        help=("Low = 90% of TDEE  •  Moderate = 85%  •  Aggressive = 80%" if is_fat_loss
-              else "Only applies when the Primary Goal is Fat Loss."),
+# ---------- Start of a session: returning client, or a clean slate ----------
+top_load, top_new = st.columns([3.6, 1], vertical_alignment="top")
+with top_new:
+    if st.button("🧹 New client", key="new_client_top", width="stretch",
+                 help="Clears the current client. Your trainer details and report "
+                      "options are kept."):
+        start_new_client()
+        st.rerun()
+with top_load, st.expander("📂 Returning client? Load their saved file"):
+    st.caption("Loads their details and plan history. Then update their current weight "
+               "to see what has changed since last time.")
+    uploaded = st.file_uploader(
+        "Client file (.json)", type=["json"], label_visibility="collapsed",
+        key=f"client_file_{st.session_state['_uploader_nonce']}",
     )
+    if uploaded is not None:
+        token = getattr(uploaded, "file_id", None) or f"{uploaded.name}:{uploaded.size}"
+        if st.session_state.get("_loaded_token") != token:
+            try:
+                loaded_profile, loaded_history = parse_client_file(json.load(uploaded))
+            except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError):
+                st.error("That file could not be read. Choose a client file saved from "
+                         "this app (a .json file).")
+            else:
+                apply_profile_to_widgets(loaded_profile)
+                st.session_state["client_history"] = loaded_history
+                st.session_state["_loaded_token"] = token
+                summary = f"Loaded **{loaded_profile.client_name or 'client'}**"
+                if loaded_history:
+                    last = datetime.date.fromisoformat(loaded_history[-1]["date"])
+                    count = len(loaded_history)
+                    summary += (f" — {count} saved plan{'s' if count != 1 else ''}, "
+                                f"most recent {last.strftime('%b %d, %Y')}")
+                st.session_state["_loaded_summary"] = summary + "."
+                st.rerun()
 
-profile = ClientProfile(
-    client_name=st.session_state["in_client_name"].strip(),
-    age=st.session_state["in_age"],
-    gender=st.session_state["in_gender"],
-    feet=st.session_state["in_feet"],
-    inches=st.session_state["in_inches"],
-    weight_lbs=st.session_state["in_weight_lbs"],
-    goal_weight_lbs=st.session_state["in_goal_weight_lbs"],
-    activity_level=st.session_state["in_activity_level"],
-    primary_goal=selected_goal,
-    fat_loss_type=st.session_state["in_fat_loss_type"] if is_fat_loss else None,
-    client_notes=st.session_state["in_client_notes"].strip(),
-    meals_per_day=int(st.session_state["meals_per_day"]),
-    review_weeks=int(st.session_state["review_weeks"]),
-    plan_date=datetime.date.today().isoformat(),
-)
+if st.session_state.get("_loaded_summary"):
+    st.caption(f"✓ {st.session_state['_loaded_summary']}")
 
-# Errors sit directly under the weight/goal fields they refer to.
-errors = validate_profile(profile)
-for err in errors:
-    st.error(err)
+
+# ============================================================
+#  INPUTS  (live — the page updates as values change)
+# ============================================================
+
+ss = st.session_state
+
+# ---------- 1. Client ----------
+section("Client")
+c_name, c_age, c_gender = st.columns([3, 1, 1.3])
+c_name.text_input("Client name", key="in_client_name", placeholder="First and last name")
+c_age.number_input("Age", 16, 90, key="in_age", step=1)
+c_gender.selectbox("Gender", GENDERS, key="in_gender")
+
+c_ft, c_in, c_wt = st.columns(3)
+c_ft.number_input("Height (ft)", 4, 7, key="in_feet", step=1)
+c_in.number_input("Height (in)", 0, 11, key="in_inches", step=1)
+c_wt.number_input("Current weight (lbs)", 80.0, 500.0, key="in_weight_lbs",
+                  step=0.1, format="%.1f")
+
+is_female = ss["in_gender"] == "Female"
+
+# ---------- 2. Life stage (female clients only) ----------
+life_stage = LIFE_STAGE_NONE
+trimester = None
+pre_pregnancy_weight = None
+provider_cleared = False
+
+if is_female:
+    section("Life Stage")
+    choice = st.radio("Is she pregnant or nursing?", LIFE_OPTIONS,
+                      key="in_life_stage", horizontal=True)
+
+    if choice == LIFE_STAGE_PREGNANT:
+        life_stage = LIFE_STAGE_PREGNANT
+        p_tri, p_pre = st.columns(2)
+        with p_tri:
+            trimester = st.radio(
+                "Current trimester", [1, 2, 3], index=None, horizontal=True,
+                format_func=lambda t: f"{TRIMESTER_LABELS[t]}", key="in_trimester",
+                help="Weeks 1–13 are the 1st trimester, 14–27 the 2nd, 28 onward the 3rd.",
+            )
+        with p_pre:
+            pre_pregnancy_weight = st.number_input(
+                "Pre-pregnancy weight (lbs)", 80.0, 500.0, value=None, step=0.1,
+                format="%.1f", key="in_pre_pregnancy_weight", placeholder="Optional",
+                help="Her weight before this pregnancy. It gives a more accurate target "
+                     "and her recommended weight-gain range. Leave blank if unknown — "
+                     "current weight is used instead.",
+            )
+        provider_cleared = st.checkbox(CLEARANCE_LABEL, key="in_cleared_pregnant")
+
+    elif choice == LIFE_STAGE_NURSING:
+        life_stage = LIFE_STAGE_NURSING
+        st.caption("The nursing adjustment assumes her baby is fed mostly breast milk.")
+        provider_cleared = st.checkbox(CLEARANCE_LABEL, key="in_cleared_nursing")
+
+is_pregnant = life_stage == LIFE_STAGE_PREGNANT
+
+# ---------- 3. Goal & activity ----------
+section("Goal & Activity")
+g_goal, g_activity = st.columns(2)
+with g_goal:
+    if is_pregnant:
+        st.selectbox("Primary goal", ["Maintenance — set for pregnancy"],
+                     disabled=True, key="in_goal_locked")
+        selected_goal = PREGNANCY_GOAL
+    else:
+        selected_goal = st.selectbox("Primary goal", GOALS, key="in_primary_goal")
+with g_activity:
+    st.selectbox("Activity level", ACTIVITY_OPTIONS, key="in_activity_level")
+
+if is_pregnant:
+    st.caption("Weight-change goals are switched off during pregnancy. Her plan is "
+               "maintenance calories plus the increase for her trimester.")
+
+uses_goal_weight = selected_goal in GOAL_WEIGHT_GOALS
+if selected_goal == "Fat Loss":
+    g_int, g_gw = st.columns(2)
+    g_int.selectbox(
+        "Fat loss intensity", FAT_LOSS_INTENSITIES, key="in_fat_loss_type",
+        help="Low = 90% of TDEE  •  Moderate = 85%  •  Aggressive = 80%",
+    )
+    g_gw.number_input("Goal weight (lbs)", 80.0, 500.0, key="in_goal_weight_lbs",
+                      step=0.1, format="%.1f")
+elif uses_goal_weight:
+    g_gw, _spacer = st.columns(2)
+    g_gw.number_input("Goal weight (lbs)", 80.0, 500.0, key="in_goal_weight_lbs",
+                      step=0.1, format="%.1f")
 
 st.text_area(
-    "Trainer Notes", key="in_client_notes",
-    placeholder="Dietary modifications, medical considerations, training schedule, "
-                "food preferences, travel weeks...",
+    "Trainer notes (optional)", key="in_client_notes", height=80,
+    placeholder="Dietary needs, medical considerations, training schedule, "
+                "food preferences, travel weeks…",
+    help="Printed on the report as coach notes.",
 )
 
-if errors:
-    st.info("Your results will appear here once the entry flagged above is fixed.")
+# ---------- Build the profile ----------
+weight_lbs = float(ss["in_weight_lbs"])
+override_g = None
+if ss.get("in_protein_override_on") and ss.get("in_protein_override_g"):
+    override_g = int(ss["in_protein_override_g"])
+
+profile = ClientProfile(
+    client_name=ss["in_client_name"].strip(),
+    age=ss["in_age"],
+    gender=ss["in_gender"],
+    feet=ss["in_feet"],
+    inches=ss["in_inches"],
+    weight_lbs=weight_lbs,
+    # Goals without a weight target keep goal weight equal to current weight.
+    goal_weight_lbs=float(ss["in_goal_weight_lbs"]) if uses_goal_weight else weight_lbs,
+    activity_level=ss["in_activity_level"],
+    primary_goal=selected_goal,
+    fat_loss_type=ss["in_fat_loss_type"] if selected_goal == "Fat Loss" else None,
+    client_notes=ss["in_client_notes"].strip(),
+    meals_per_day=int(ss.get("meals_per_day", 3)),
+    review_weeks=int(ss.get("review_weeks", 3)),
+    plan_date=datetime.date.today().isoformat(),
+    life_stage=life_stage,
+    trimester=trimester,
+    pre_pregnancy_weight_lbs=pre_pregnancy_weight,
+    provider_cleared=bool(provider_cleared),
+    protein_override_g=override_g,
+    fat_carb_balance=int(ss.get("fat_carb_slider", 50)),
+)
+
+# A manual protein number below the pregnancy / nursing minimum is not applied.
+# It is reported next to the control instead of stopping the page, because the
+# control that fixes it lives further down — stopping here would hide it.
+override_problem = None
+if profile.protein_override_g is not None:
+    _minimum = minimum_protein_g(profile)
+    if _minimum is not None and profile.protein_override_g < _minimum:
+        _stage_word = "pregnancy" if profile.is_pregnant else "nursing"
+        override_problem = (
+            f"**Manual protein not applied.** {profile.protein_override_g}g is below the "
+            f"recommended minimum for {_stage_word} (**{_minimum}g**). The standard amount "
+            f"is being used — raise the manual number to at least {_minimum}g."
+        )
+        profile.protein_override_g = None
+
+# ---------- Not ready yet? Say what is missing, calmly ----------
+gate = life_stage_gate(profile)
+if gate:
+    st.markdown(
+        f'<div class="bbc-gate"><div class="t">One more step</div>'
+        f'<div class="d">{html.escape(gate)}</div></div>',
+        unsafe_allow_html=True,
+    )
     st.stop()
 
+errors = validate_profile(profile)
+if errors:
+    for err in errors:
+        st.error(err)
+    st.stop()
 
 
 # ============================================================
 #  RESULTS
 # ============================================================
 
-section("Daily Energy Targets")
+plan = build_plan(profile, profile.fat_carb_balance)
+snapshot = plan_snapshot(profile, plan)
+history = ss.get("client_history") or []
+previous = previous_snapshot(history, profile.plan_date)
 
-balance = st.session_state["fat_carb_slider"]
-plan = build_plan(profile, balance)
+is_nursing = plan.life_stage == LIFE_STAGE_NURSING
+tri_label = TRIMESTER_LABELS.get(plan.trimester, "")
+delta = plan.daily_calorie_delta
+pcts = plan.macro_percentages()
 
-with st.container(key="energy_row"):
-    e1, e2, e3 = st.columns(3)
-e1.metric("BMR", f"{plan.bmr:,.0f} cal", help="Mifflin-St Jeor estimate at rest.")
-e2.metric("Estimated TDEE", f"{plan.tdee:,} cal", help="BMR × activity multiplier.")
-with e3:
-    st.metric(
-        "Daily Target", f"{plan.target_calories:,} cal",
-        delta=(f"{plan.daily_calorie_delta:+,} cal/day vs TDEE"
-               if plan.daily_calorie_delta else "At maintenance"),
-        delta_color="off",
-    )
+first_name = profile.client_name.split()[0] if profile.client_name else ""
+section(f"{first_name}'s Daily Targets" if first_name else "Daily Targets", major=True)
 
-if plan.daily_calorie_delta:
-    word = "deficit" if plan.daily_calorie_delta < 0 else "surplus"
-    daily = abs(plan.daily_calorie_delta)
-    weekly = daily * 7
-    st.caption(
-        f"That {word} of **{daily:,} cal/day** adds up to **{weekly:,} cal/week** "
-        f"(~{weekly / 3500:.2f} lbs of theoretical tissue change per week)."
-    )
+# ---------- The four numbers that matter ----------
+if is_pregnant:
+    cal_sub = (f"includes +{plan.life_stage_add} · {tri_label} trimester"
+               if plan.life_stage_add else "maintenance · 1st trimester")
+elif is_nursing:
+    cal_sub = f"includes +{plan.life_stage_add} for nursing"
+elif delta < 0:
+    cal_sub = f"{abs(delta):,} below maintenance"
+elif delta > 0:
+    cal_sub = f"{delta:,} above maintenance"
+else:
+    cal_sub = "at maintenance"
 
-# ---------- Macros ----------
-section("Macronutrient Targets")
+protein_sub = f"{plan.protein_per_lb(profile.weight_lbs):g} g per lb"
+if plan.protein_overridden:
+    protein_sub += " · set manually"
+fat_sub = f"{pcts['Fat']:.0f}% of calories" if plan.has_valid_macros else "—"
+carb_sub = f"{pcts['Carbs']:.0f}% of calories" if plan.has_valid_macros else "over-allocated"
+carb_cls = "bbc-stat carb" + ("" if plan.has_valid_macros else " bad")
 
-st.markdown("**Fat / Carb Balance**")
-# End labels live in one HTML row (not side columns) so they stay put on phones.
-st.markdown('<div class="slider-ends"><span>🥑 Fat</span><span>🍚 Carbs</span></div>',
-            unsafe_allow_html=True)
-# Same values the old st.slider produced (0-100, step 5); only the readout
-# changes, showing the resulting fat % instead of a bare 0-100 number.
-st.select_slider("Fat / Carb Balance", options=list(range(0, 101, 5)),
-                 key="fat_carb_slider", label_visibility="collapsed",
-                 format_func=lambda v: f"{fat_pct_from_slider(v) * 100:.0f}% fat")
-
-st.caption(
-    f"Fat is set at **{plan.fat_pct * 100:.0f}% of total calories** "
-    f"(centered = 30%, range 20–40%). Protein is fixed by goal; carbohydrates take "
-    f"the remainder."
+st.markdown(
+    f"""<div class="bbc-hero">
+      <div class="bbc-stat accent"><div class="lbl">Daily calories</div>
+        <div class="val">{plan.target_calories:,}</div><div class="sub">{cal_sub}</div></div>
+      <div class="bbc-stat protein"><div class="lbl">Protein</div>
+        <div class="val">{plan.protein_g}<span class="unit">g</span></div>
+        <div class="sub">{protein_sub}</div></div>
+      <div class="bbc-stat fat"><div class="lbl">Fat</div>
+        <div class="val">{plan.fat_g:g}<span class="unit">g</span></div>
+        <div class="sub">{fat_sub}</div></div>
+      <div class="{carb_cls}"><div class="lbl">Carbs</div>
+        <div class="val">{plan.carb_g:g}<span class="unit">g</span></div>
+        <div class="sub">{carb_sub}</div></div>
+    </div>""",
+    unsafe_allow_html=True,
 )
 
-with st.container(key="macro_row"):
-    m1, m2, m3 = st.columns(3)
-m1.metric("Protein", f"{plan.protein_g}g",
-          help=f"{plan.protein_per_lb(profile.weight_lbs)}g per lb of current bodyweight")
-m2.metric("Fat", f"{plan.fat_g:g}g", help=f"{plan.fat_cal:,.0f} calories")
-m3.metric("Carbs", f"{plan.carb_g:g}g", help=f"{plan.carb_cal:,.0f} calories")
-
-pcts = plan.macro_percentages()
 if plan.has_valid_macros and sum(pcts.values()) > 0:
     st.markdown(
         f"""<div class="macro-bar">
         <div class="macro-seg" style="width:{pcts['Protein']}%;background:{INK};color:#fff;">
             Protein {pcts['Protein']:.0f}%</div>
-        <div class="macro-seg" style="width:{pcts['Fat']}%;background:{BRAND_BLUE};color:#fff;">
+        <div class="macro-seg" style="width:{pcts['Fat']}%;background:{BRAND_BLUE};color:{INK};">
             Fat {pcts['Fat']:.0f}%</div>
         <div class="macro-seg" style="width:{pcts['Carbs']}%;background:{BLUE_TINT};color:{INK};">
             Carbs {pcts['Carbs']:.0f}%</div>
@@ -607,210 +885,373 @@ if plan.has_valid_macros and sum(pcts.values()) > 0:
         unsafe_allow_html=True,
     )
 
-st.caption(f"Total from macros: **{plan.macro_calorie_total:,.0f} calories**")
-
-with st.container(key="hydration_row"):
-    w1, w2 = st.columns(2)
-w1.metric("💧 Water", f"{plan.water_oz} oz",
-          help=f"About {plan.water_cups} cups/day (~0.5 oz per lb, plus a bump for "
-               f"very active clients).")
-w2.metric("🌾 Fiber", f"{plan.fiber_g} g",
-          help="About 14g per 1,000 calories — supports digestion and satiety.")
-
-# ---------- Per-meal reference ----------
-meals = st.radio("Meals per day", MEALS_OPTIONS, horizontal=True,
-                 key="meals_per_day",
-                 help="Splits the daily targets evenly as a starting reference.")
-if plan.has_valid_macros:
-    pm = plan.per_meal(meals)
-    st.caption(
-        f"Roughly per meal across {meals}: **{pm['protein_g']}g protein · "
-        f"{pm['fat_g']}g fat · {pm['carb_g']}g carbs · {pm['calories']:,} cal**"
-    )
-
-    with st.expander("🍽️ What these macros look like in real food"):
-        anchors = plan.food_anchors()
-        fa1, fa2, fa3 = st.columns(3)
-        for col, (macro, grams, label) in zip(
-            (fa1, fa2, fa3),
-            [("protein", plan.protein_g, "Protein"),
-             ("fat", plan.fat_g, "Fat"),
-             ("carb", plan.carb_g, "Carbs")],
-        ):
-            with col:
-                st.markdown(f"**{label} · {grams:g}g**")
-                for line in anchors[macro]:
-                    st.markdown(f"<span style='font-size:0.85rem'>{line}</span>",
-                                unsafe_allow_html=True)
-        st.caption("Each is one way to hit that macro for the whole day with a single "
-                   "food — yardsticks, not meal plans.")
-
-    with st.expander("📅 A sample day"):
-        day = plan.sample_day(meals)
-        if day:
-            st.caption("One way the day could come together. Swap foods freely — aim to "
-                       "land near the daily totals, not to copy this exactly.")
-            for m in day:
-                st.markdown(
-                    f"**{m['name']}** · {m['calories']:,} cal — "
-                    f"{m['protein_g']}g P · {m['fat_g']}g F · {m['carb_g']}g C  \n"
-                    f"<span style='color:#4A6472;font-size:0.85rem'>{m['idea']}</span>",
-                    unsafe_allow_html=True,
-                )
-        else:
-            st.caption("Sample day is unavailable while the macro split is invalid.")
-else:
-    st.caption("Per-meal and food breakdowns are hidden until the macro split is "
-               "valid — adjust the slider or calorie target above.")
-
-for warning in plan.warnings:
-    st.warning(warning)
-
-# ---------- Timeframe ----------
-if plan.timeframe:
-    months, days, weeks = plan.timeframe
-    section("Goal Progress Estimate")
-    with st.container(key="progress_row"):
-        t1, t2, t3 = st.columns(3)
-    t1.metric("Goal Weight", f"{profile.goal_weight_lbs:g} lbs")
-    t2.metric("Change Needed",
-              f"{abs(profile.goal_weight_lbs - profile.weight_lbs):g} lbs")
-    t3.metric("Estimated Timeframe", f"{months} mo, {days} d",
-              help=f"About {weeks:g} weeks at the planned rate of change.")
-    target_date = datetime.date.today() + datetime.timedelta(weeks=weeks)
-    st.caption(
-        f"At the planned rate, that lands around **{target_date.strftime('%B %Y')}**. "
-        f"Estimates assume steady adherence; real progress is rarely linear."
-    )
-else:
-    st.caption(f"No goal-weight timeframe for {profile.primary_goal}: progress on this "
-               f"goal isn't planned around a weekly rate of weight change.")
-
-# ---------- Reasoning ----------
-section("Professional Reasoning")
-why_html = build_why_text(profile, plan)
-st.markdown("**Why these calories?**")
-st.markdown(why_html.replace("<b>", "**").replace("</b>", "**"))
-
-st.markdown("**Macro strategy**")
-anchor = "goal weight" if profile.primary_goal == "Fat Loss" else "current bodyweight"
+# ---------- Supporting facts ----------
+chips: list[tuple[str, str]] = [("BMR", f"{plan.bmr:,.0f}"), ("TDEE", f"{plan.tdee:,}")]
+if is_pregnant:
+    chips.append((f"{tri_label} trimester", f"+{plan.life_stage_add}"))
+elif is_nursing:
+    chips.append(("Nursing", f"+{plan.life_stage_add}"))
+if delta:
+    chips.append(("Deficit" if delta < 0 else "Surplus",
+                  f"{abs(delta):,}/day · ~{abs(delta) * 7 / 3500:.2f} lb/wk"))
+if plan.timeframe and not plan.floor_applied:
+    chips.append(("To goal", f"~{plan.timeframe[0]} mo {plan.timeframe[1]} d"))
+if plan.gain_range:
+    chips.append(("Recommended gain", f"{plan.gain_range[0]}–{plan.gain_range[1]} lbs"))
+chips.append(("Water", f"{plan.water_oz} oz"))
+chips.append(("Fiber", f"{plan.fiber_g} g"))
 st.markdown(
-    f"Protein is set first, from **{anchor}**, because it is the target with the least "
-    f"room to compromise — it protects lean mass and drives satiety. Fat is then set as "
-    f"a share of total calories to support hormone function, and carbohydrates take "
-    f"whatever remains as training fuel. Use the slider to shift that fat/carb split "
-    f"toward whatever the client actually eats and performs on."
-)
-
-GOAL_NOTES = {
-    "Low": "A conservative deficit. Slower on paper, but far easier to sustain — "
-           "which is usually what determines the outcome.",
-    "Moderate": "A balanced deficit. Meaningful weekly progress that most clients can "
-                "hold for a full phase.",
-    "Aggressive": "A larger deficit. Best for clients with more to lose, good adherence "
-                  "history, and a defined end date. Watch recovery and training quality.",
-    "Muscle Gain": "A controlled surplus supports growth while limiting fat gain. Pair "
-                   "with progressive overload — a surplus without a training stimulus "
-                   "is just a surplus.",
-    "Reverse Diet": "Calories increase gradually to restore energy, hormone function, "
-                    "and metabolic rate after dieting. Expect some weight change; that "
-                    "is the point.",
-    "Body Recomposition": "A small deficit with high protein and consistent resistance "
-                          "training. Scale weight may barely move while body composition "
-                          "shifts — track photos and measurements too.",
-    "Maintenance": "Calories support performance, recovery, and consistency without "
-                   "pushing weight in either direction.",
-}
-note_key = (profile.fat_loss_type if profile.primary_goal == "Fat Loss"
-            else profile.primary_goal)
-if note_key in GOAL_NOTES:
-    card(GOAL_NOTES[note_key])
-
-if profile.client_notes:
-    st.markdown("**Trainer notes**")
-    st.markdown("\n".join(f"> {line}" for line in profile.client_notes.splitlines()))
-
-st.markdown(
-    '<div class="disclaimer"><strong>Disclaimer:</strong> General educational guidance '
-    'based on evidence-based nutrition principles. Not medical or dietetic advice. '
-    'Clients with medical conditions, who are pregnant or nursing, or who take '
-    'prescription medication should consult their healthcare provider before changing '
-    'their nutrition.</div>',
+    '<div class="bbc-chips">' + "".join(
+        f'<span class="bbc-chip"><span class="k">{html.escape(k)}</span>'
+        f'<span class="v">{html.escape(v)}</span></span>' for k, v in chips
+    ) + "</div>",
     unsafe_allow_html=True,
 )
 
-# ---------- Export ----------
-section("Export &amp; Share")
+# These two blocks are always-present containers so that a note appearing or
+# disappearing never shifts the tabs below and resets which tab is open.
+stage_box = st.container()
+flags_box = st.container()
+
+# ---------- Pregnancy / nursing explanation ----------
+stage_text = build_life_stage_text(profile, plan)
+if stage_text:
+    with stage_box:
+        if is_pregnant:
+            label = (f"Pregnancy adjustment — {tri_label} trimester, "
+                     f"+{plan.life_stage_add} calories a day")
+        else:
+            label = f"Nursing adjustment — +{plan.life_stage_add} calories a day"
+        with st.expander(label, expanded=True):
+            st.markdown(
+                '<div class="bbc-prose">'
+                + "".join(f"<p>{paragraph}</p>" for paragraph in stage_text["paragraphs"])
+                + f'<p class="note">{html.escape(stage_text["provider_note"])}</p></div>',
+                unsafe_allow_html=True,
+            )
+
+# ---------- Coach flags ----------
+if override_problem:
+    with flags_box:
+        st.error(override_problem, icon="🚫")
+if plan.warnings:
+    with flags_box:
+        count = len(plan.warnings)
+        st.warning(
+            f"**{count} thing{'s' if count != 1 else ''} to check** — for your judgment, "
+            f"not printed on the report.\n\n" + "\n".join(f"- {w}" for w in plan.warnings),
+            icon="⚠️",
+        )
+
+# ---------- Detail, one topic at a time ----------
+tab_tune, tab_food, tab_why, tab_progress = st.tabs(
+    ["Fine-tune", "Food guide", "Why these numbers", "Progress"]
+)
+
+with tab_tune:
+    st.markdown("**Fat / carb balance**")
+    st.markdown('<div class="bbc-ends"><span>← More fat</span><span>More carbs →</span></div>',
+                unsafe_allow_html=True)
+    with st.container(key="balance_slider"):
+        st.slider("Fat / carb balance", 0, 100, step=5, key="fat_carb_slider",
+                  label_visibility="collapsed", format="%d")
+    if plan.protein_overridden:
+        st.caption(
+            f"Fat is **{plan.actual_fat_pct * 100:.0f}% of total calories** after the "
+            f"protein adjustment. Carbohydrates take the remainder."
+        )
+    else:
+        st.caption(
+            f"Fat is set at **{plan.fat_pct * 100:.0f}% of total calories** (centered = "
+            f"30%, range 20–40%). Carbohydrates take the remainder."
+        )
+
+    st.markdown("**Protein**")
+    _rule_anchor, rule_mult = PROTEIN_RULES.get(
+        PREGNANCY_GOAL if is_pregnant else profile.primary_goal, ("current", 1.0))
+    st.caption(
+        f"Standard rule for this goal: {plan.protein_anchor_label} × {rule_mult:.1f} = "
+        f"**{plan.formula_protein_g}g**."
+    )
+    override_on = st.toggle(
+        "Set protein manually", key="in_protein_override_on",
+        help="For clients who cannot realistically eat the standard amount. Total "
+             "calories stay the same; the difference is split evenly between fat "
+             "and carbs.",
+    )
+    if override_on:
+        if "in_protein_override_g" not in ss:
+            ss["in_protein_override_g"] = int(_clamp(
+                plan.formula_protein_g, PROTEIN_OVERRIDE_MIN_G, PROTEIN_OVERRIDE_MAX_G, 150))
+        o_input, o_note = st.columns([1, 2], vertical_alignment="bottom")
+        o_input.number_input("Protein target (g)", PROTEIN_OVERRIDE_MIN_G,
+                             PROTEIN_OVERRIDE_MAX_G, step=5, key="in_protein_override_g")
+        if override_problem:
+            o_note.caption("Not applied — below the minimum for this client. "
+                           "See the note above.")
+        elif plan.protein_overridden:
+            moved = abs(plan.formula_protein_g - plan.protein_g) * 4
+            direction = "into" if plan.protein_g < plan.formula_protein_g else "out of"
+            o_note.caption(
+                f"{plan.formula_protein_g}g → **{plan.protein_g}g**. {moved:,} calories "
+                f"moved evenly {direction} fat and carbs. Total calories unchanged."
+            )
+        else:
+            o_note.caption("Matches the standard rule — change the number to adjust.")
+
+with tab_food:
+    meals = st.radio("Meals per day", MEAL_OPTIONS, horizontal=True, key="meals_per_day")
+    if plan.has_valid_macros:
+        pm = plan.per_meal(meals)
+        st.markdown(
+            f"Split evenly, each meal lands near **{pm['calories']:,} cal** — "
+            f"{pm['protein_g']}g protein · {pm['fat_g']}g fat · {pm['carb_g']}g carbs."
+        )
+
+        st.markdown("**A sample day**")
+        rows = "".join(
+            f"<tr><td><b>{html.escape(m['name'])}</b></td>"
+            f"<td><span class='idea'>{html.escape(m['idea'])}</span></td>"
+            f"<td class='num'>{m['calories']:,}</td><td class='num'>{m['protein_g']}</td>"
+            f"<td class='num'>{m['fat_g']}</td><td class='num'>{m['carb_g']}</td></tr>"
+            for m in plan.sample_day(meals)
+        )
+        st.markdown(
+            "<table class='bbc-table'><thead><tr><th>Meal</th><th>Idea</th>"
+            "<th class='num'>Cal</th><th class='num'>P</th><th class='num'>F</th>"
+            f"<th class='num'>C</th></tr></thead><tbody>{rows}</tbody></table>",
+            unsafe_allow_html=True,
+        )
+        st.caption("One way the day could come together. Swap foods freely — aim for the "
+                   "daily totals, not a copy of this.")
+
+        st.markdown("**What each macro looks like in real food**")
+        anchors = plan.food_anchors()
+        body = "".join(
+            f"<tr><td>{html.escape(p)}</td><td>{html.escape(f)}</td>"
+            f"<td>{html.escape(c)}</td></tr>"
+            for p, f, c in zip(anchors["protein"], anchors["fat"], anchors["carb"])
+        )
+        st.markdown(
+            f"<table class='bbc-table'><thead><tr><th>Protein · {plan.protein_g}g</th>"
+            f"<th>Fat · {plan.fat_g:g}g</th><th>Carbs · {plan.carb_g:g}g</th></tr></thead>"
+            f"<tbody>{body}</tbody></table>",
+            unsafe_allow_html=True,
+        )
+        st.caption("Each line is one way to hit that macro for the whole day with a "
+                   "single food — yardsticks, not meal plans.")
+    else:
+        st.caption("Meal and food breakdowns appear once the macro split is valid — "
+                   "adjust the balance or protein under Fine-tune.")
+
+with tab_why:
+    st.markdown("**Why these calories**")
+    st.markdown(md(build_why_text(profile, plan)))
+
+    st.markdown("**How the macros are set**")
+    if plan.protein_overridden:
+        protein_line = (f"Protein was set manually at **{plan.protein_g}g** (the standard "
+                        f"rule gives {plan.formula_protein_g}g).")
+    else:
+        protein_line = (f"Protein is set first, from **{plan.protein_anchor_label}**, "
+                        f"because it is the target with the least room to compromise — "
+                        f"it protects lean mass and drives satiety.")
+    st.markdown(
+        f"{protein_line} Fat is then set as a share of total calories to support "
+        f"hormone function, and carbohydrates take what remains as training fuel. Use "
+        f"**Fine-tune** to shift the fat/carb split toward what the client actually "
+        f"eats and performs on."
+    )
+
+    GOAL_NOTES = {
+        "Low": "A conservative deficit. Slower on paper, but far easier to sustain — "
+               "which is usually what determines the outcome.",
+        "Moderate": "A balanced deficit. Meaningful weekly progress that most clients can "
+                    "hold for a full phase.",
+        "Aggressive": "A larger deficit. Best for clients with more to lose, good adherence "
+                      "history, and a defined end date. Watch recovery and training quality.",
+        "Muscle Gain": "A controlled surplus supports growth while limiting fat gain. Pair "
+                       "with progressive overload — a surplus without a training stimulus "
+                       "is just a surplus.",
+        "Reverse Diet": "Calories increase gradually to restore energy, hormone function, "
+                        "and metabolic rate after dieting. Expect some weight change; that "
+                        "is the point.",
+        "Body Recomposition": "A small deficit with high protein and consistent resistance "
+                              "training. Scale weight may barely move while body composition "
+                              "shifts — track photos and measurements too.",
+        "Maintenance": "Calories support performance, recovery, and consistency without "
+                       "pushing weight in either direction.",
+        "Pregnancy": "The aim is steady, well-fueled training and healthy weight gain — "
+                     "not weight change. Recheck her targets at each new trimester.",
+    }
+    if is_pregnant:
+        note_key = "Pregnancy"
+    elif profile.primary_goal == "Fat Loss":
+        note_key = profile.fat_loss_type
+    else:
+        note_key = profile.primary_goal
+    if note_key in GOAL_NOTES:
+        card(GOAL_NOTES[note_key])
+
+with tab_progress:
+    shown_any = False
+
+    if plan.timeframe and not plan.floor_applied:
+        shown_any = True
+        months, days, weeks = plan.timeframe
+        st.markdown("**Goal estimate**")
+        t1, t2, t3 = st.columns(3)
+        t1.metric("Goal weight", f"{profile.goal_weight_lbs:g} lbs")
+        t2.metric("Change needed",
+                  f"{abs(profile.goal_weight_lbs - profile.weight_lbs):g} lbs")
+        t3.metric("Estimated time", f"{months} mo, {days} d")
+        target_date = datetime.date.today() + datetime.timedelta(weeks=weeks)
+        st.caption(
+            f"At the planned rate, that lands around **{target_date.strftime('%B %Y')}**. "
+            f"Estimates assume steady adherence; real progress is rarely linear."
+        )
+
+    if is_pregnant and plan.gain_range:
+        shown_any = True
+        st.markdown("**Pregnancy weight gain**")
+        w1, w2, w3 = st.columns(3)
+        w1.metric("Pre-pregnancy BMI", f"{plan.pre_pregnancy_bmi:g}",
+                  help=plan.pre_pregnancy_bmi_category)
+        w2.metric("Recommended total", f"{plan.gain_range[0]}–{plan.gain_range[1]} lbs")
+        w3.metric("So far", f"{plan.gain_so_far:+g} lbs")
+        st.caption("Recommended total gain across the whole pregnancy for a single baby, "
+                   "based on her pre-pregnancy BMI.")
+
+    if previous:
+        shown_any = True
+        prev_date = datetime.date.fromisoformat(previous["date"])
+        gap = days_between(previous["date"], snapshot["date"])
+        st.markdown(f"**Since the last plan** — {prev_date.strftime('%b %d, %Y')} "
+                    f"({gap} day{'s' if gap != 1 else ''} ago)")
+        comparison = compare_snapshots(previous, snapshot)
+        for col, row in zip(st.columns(len(comparison)), comparison):
+            fmt = f"{{:,.{row['decimals']}f}}"
+            change = row["change"]
+            change_text = ("no change" if change == 0
+                           else f"{'+' if change > 0 else '−'}{fmt.format(abs(change))} {row['unit']}")
+            col.metric(row["label"], f"{fmt.format(row['after'])} {row['unit']}",
+                       delta=change_text, delta_color="off")
+
+    if history:
+        shown_any = True
+        with st.expander(f"All saved plans ({len(history)})"):
+            table_rows = "".join(
+                f"<tr><td>{datetime.date.fromisoformat(e['date']).strftime('%b %d, %Y')}</td>"
+                f"<td class='num'>{float(e['weight_lbs']):g}</td>"
+                f"<td class='num'>{int(e['target_calories']):,}</td>"
+                f"<td class='num'>{e.get('protein_g', '—')}</td>"
+                f"<td class='num'>{e.get('fat_g', '—')}</td>"
+                f"<td class='num'>{e.get('carb_g', '—')}</td>"
+                f"<td>{html.escape(str(e.get('primary_goal') or '—'))}</td></tr>"
+                for e in reversed(history)
+            )
+            st.markdown(
+                "<table class='bbc-table'><thead><tr><th>Date</th><th class='num'>Weight</th>"
+                "<th class='num'>Calories</th><th class='num'>P</th><th class='num'>F</th>"
+                f"<th class='num'>C</th><th>Goal</th></tr></thead><tbody>{table_rows}"
+                "</tbody></table>",
+                unsafe_allow_html=True,
+            )
+
+    if not previous:
+        if shown_any:
+            st.caption("To track change over time, save the client file below and load it "
+                       "at the next session.")
+        else:
+            st.markdown("**No history yet**")
+            st.caption("Save the client file below after this session. Load it next time "
+                       "and this tab will show what has changed — weight, calories, "
+                       "and macros.")
+
+
+# ============================================================
+#  EXPORT & SHARE
+# ============================================================
+
+section("Export & Share", major=True)
 
 safe_name = ("".join(c for c in profile.client_name if c.isalnum() or c in " -_")
              .strip().replace(" ", "_") or "Client")
 today = datetime.date.today()
-# Filename date follows the plan date shown on the report, not the download moment.
-try:
-    file_date = (datetime.date.fromisoformat(profile.plan_date)
-                 if profile.plan_date else today)
-except (ValueError, TypeError):
-    file_date = today
 
-review_weeks = st.select_slider(
-    "Check in again after", options=REVIEW_WEEK_OPTIONS,
-    key="review_weeks",
-    format_func=lambda w: "No date" if w == 0 else ("1 week" if w == 1 else f"{w} weeks"),
-    help="Sets the review date shown on the report. 'No date' omits it.",
+x_review, x_note = st.columns([1.3, 1], vertical_alignment="bottom")
+with x_review:
+    review_weeks = st.select_slider(
+        "Check in again after", options=REVIEW_OPTIONS, key="review_weeks",
+        format_func=lambda w: "No date" if w == 0 else ("1 week" if w == 1 else f"{w} weeks"),
+        help="Sets the review date printed on the report.",
+    )
+with x_note:
+    if review_weeks:
+        review_date = today + datetime.timedelta(weeks=review_weeks)
+        st.caption(f"Review date on the report: **{review_date.strftime('%B %d, %Y')}**")
+    else:
+        st.caption("No review date will be printed.")
+
+# The PDF is rebuilt whenever anything that feeds it changes, so the download
+# can never be out of step with what is on screen.
+pdf_options = dict(
+    trainer_name=ss.get("trainer_name", ""),
+    trainer_email=ss.get("trainer_email", ""),
+    gym_location=ss.get("gym_location", ""),
+    include_member_guide=include_guide,
+    show_food_anchors=show_anchors,
+    show_sample_day=show_sample_day,
+    show_tracker=show_tracker,
 )
-if review_weeks:
-    review_date = today + datetime.timedelta(weeks=review_weeks)
-    st.caption(f"Report will show a review date of **{review_date.strftime('%B %d, %Y')}**.")
+fingerprint = json.dumps(
+    {"profile": profile.to_dict(), "options": pdf_options, "previous": previous},
+    sort_keys=True, default=str,
+)
+if ss.get("_pdf_fingerprint") != fingerprint:
+    try:
+        ss["_pdf_bytes"] = generate_pdf(profile, plan, previous=previous,
+                                        **pdf_options).getvalue()
+        ss["_pdf_fingerprint"] = fingerprint
+    except Exception:  # noqa: BLE001 — show a message rather than a broken page
+        ss["_pdf_bytes"] = None
+        ss["_pdf_fingerprint"] = None
+
+x_pdf, x_save = st.columns(2)
+with x_pdf:
+    if ss.get("_pdf_bytes"):
+        st.download_button(
+            "⬇️ Download PDF report", data=ss["_pdf_bytes"],
+            file_name=f"Nutrition_Report_{safe_name}_{today.isoformat()}.pdf",
+            mime="application/pdf", width="stretch", type="primary",
+            on_click="ignore",
+        )
+    else:
+        st.error("The PDF could not be built. Check the inputs above and try again.")
+with x_save:
+    st.download_button(
+        "💾 Save client file",
+        data=json.dumps(build_client_file(profile, plan, history), indent=2),
+        file_name=f"Client_{safe_name}.json",
+        mime="application/json", width="stretch", type="secondary",
+        on_click="ignore",
+        help="Saves their details and this plan to your computer. Load it next "
+             "session to pick up where you left off and track progress.",
+    )
 
 if not profile.client_name:
-    st.caption("Add a client name above to personalize the report and file names.")
+    st.caption("Add a client name at the top to personalize the report and file names.")
 
-# Everything the PDF depends on. A built PDF is only offered for download while
-# these still match, so a trainer can't send a report with outdated numbers.
-pdf_inputs = json.dumps([
-    profile.to_dict(), balance, include_guide, show_anchors, show_sample_day,
-    show_tracker, *(st.session_state.get(k, "")
-                    for k in ("trainer_name", "trainer_email", "gym_location")),
-])
-
-x1, x2 = st.columns(2)
-with x1:
-    if st.button("📄 Build PDF Report", width="stretch", type="primary"):
-        with st.spinner("Building PDF…"):
-            st.session_state["pdf_bytes"] = generate_pdf(
-                profile, plan,
-                trainer_name=st.session_state.get("trainer_name", ""),
-                include_member_guide=include_guide,
-                trainer_email=st.session_state.get("trainer_email", ""),
-                gym_location=st.session_state.get("gym_location", ""),
-                show_food_anchors=show_anchors,
-                show_sample_day=show_sample_day,
-                show_tracker=show_tracker,
-            ).getvalue()
-            st.session_state["pdf_inputs"] = pdf_inputs
-    pdf_is_current = st.session_state.get("pdf_inputs") == pdf_inputs
-    if st.session_state.get("pdf_bytes") and not pdf_is_current:
-        st.caption("Inputs changed since the last PDF was built. Build it again to "
-                   "download the updated report.")
-    elif st.session_state.get("pdf_bytes"):
-        st.download_button(
-            "⬇️ Download PDF", data=st.session_state["pdf_bytes"],
-            file_name=f"Nutrition_Report_{safe_name}_{file_date}.pdf",
-            mime="application/pdf", width="stretch", type="primary",
-        )
-with x2:
-    st.download_button(
-        "💾 Save Client Profile (.json)",
-        data=json.dumps(profile.to_dict(), indent=2),
-        file_name=f"Profile_{safe_name}.json",
-        mime="application/json", width="stretch", type="secondary",
-        help="Reload later from the sidebar to regenerate or update this plan.",
-    )
-    st.link_button("📝 Open Client Notes (Basecamp)", BASECAMP_URL, width="stretch")
-
+# ---------- Email draft ----------
 macro_line = f"Protein {plan.protein_g}g | Fat {plan.fat_g:g}g | Carbs {plan.carb_g:g}g"
-why_plain = why_html.replace("<b>", "").replace("</b>", "")
-signature = st.session_state.get("trainer_name", "").strip() or "[Your Name]"
+signature = ss.get("trainer_name", "").strip() or "[Your Name]"
+stage_email = ""
+if stage_text:
+    stage_email = (
+        f"\n{stage_text['title']}:\n"
+        + "\n".join(plain(p) for p in stage_text["paragraphs"])
+        + f"\n\n{stage_text['provider_note']}\n"
+    )
 
 email_body = f"""Subject: Your Personalized Nutrition Plan
 
@@ -822,8 +1263,8 @@ Daily Calories: {plan.target_calories:,}
 Macros: {macro_line}
 
 Why these numbers:
-{why_plain}
-
+{plain(build_why_text(profile, plan))}
+{stage_email}
 Remember, these are a starting point. We'll track how you feel and perform
 over the next two to three weeks and adjust from there.
 
@@ -832,35 +1273,39 @@ Questions? Bring them to your next session.
 {signature}
 Burn Boot Camp"""
 
-with st.expander("📋 Email draft — click the copy icon in the top-right of the box"):
-    st.code(email_body, language=None)
+with st.expander("📋 Email draft"):
+    st.caption("Use the copy icon at the top-right of the box.")
+    st.code(email_body, language=None, wrap_lines=True)
 
-# st.iframe replaces st.components.v1.html, which Streamlit is removing.
-with st.container(key="print_button"):
-    # The iframe is its own page: zero its margins so the button fits the fixed
-    # height (no scrollbar), and give it a sans-serif font like the app's.
-    st.iframe(
+# ---------- Secondary actions ----------
+a_base, a_print, a_new = st.columns(3)
+with a_base:
+    st.link_button("📝 Client notes (Basecamp)", BASECAMP_URL, width="stretch")
+with a_print:
+    # A plain button in the page itself (no iframe), so it matches its
+    # neighbours exactly. The markup is static — no user input reaches it.
+    st.html(
         """
-    <style>html, body { margin: 0; overflow: hidden; }</style>
-    <button onclick="window.parent.print()" style="
-        width:100%; padding:0.55rem 1rem; border-radius:8px; font-weight:600;
-        font-size:0.95rem; cursor:pointer; color:#0A3D55; background:#FFFFFF;
-        border:1.5px solid #BEE9F7;
-        font-family:'Source Sans Pro','Source Sans 3',system-ui,-apple-system,'Segoe UI',sans-serif;"
-        onmouseover="this.style.borderColor='#00B2E2';this.style.color='#00B2E2';this.style.background='#E8F8FD';"
-        onmouseout="this.style.borderColor='#BEE9F7';this.style.color='#0A3D55';this.style.background='#FFFFFF';">
-        🖨️ Print this page
-    </button>
+        <button id="bbc-print" class="bbc-print-btn" type="button">🖨️ Print this page</button>
+        <script>
+          (function () {
+            var btn = document.getElementById("bbc-print");
+            // Assigning (not adding) the handler keeps it to exactly one,
+            // however many times this block is re-run.
+            if (btn) { btn.onclick = function () { window.print(); }; }
+          })();
+        </script>
         """,
-        height=44,
+        unsafe_allow_javascript=True,
     )
-st.caption("Tip: the PDF is the client-ready deliverable. Printing the page is handy "
-           "for a quick paper copy of what's on screen.")
+with a_new:
+    if st.button("🧹 Start a new client", type="secondary", width="stretch",
+                 help="Clears this client. Your trainer details and report options "
+                      "are kept."):
+        start_new_client()
+        st.rerun()
 
-# Destructive action last, set apart from the export buttons.
-st.markdown(f'<hr style="border:none;border-top:1px solid {BLUE_LINE};margin:1.2rem 0 0.6rem;">',
-            unsafe_allow_html=True)
-with st.popover("🗑️ Reset Form"):
-    st.markdown("Clear all client fields? Trainer details and PDF settings are kept.")
-    st.button("Yes, reset", key="confirm_reset", type="primary", width="stretch",
-              on_click=reset_client)
+st.markdown(
+    f'<div class="disclaimer"><strong>Disclaimer:</strong> {disclaimer_text(plan)}</div>',
+    unsafe_allow_html=True,
+)
