@@ -402,3 +402,180 @@ def test_life_stage_and_override():
 
 
 test_life_stage_and_override()
+
+
+def test_progress_tracking():
+    """Progress over time: totals, pace, percent to goal, chart rules, PDF.
+
+    Everything here is display only. The last check confirms that loading a
+    history never changes a single number in the plan itself.
+    """
+    import datetime
+    import random
+
+    try:
+        import pymupdf            # only needed to read text back out of the PDF
+    except ImportError:
+        pymupdf = None
+
+    from client_file import (
+        MIN_CHART_POINTS, expected_weekly_pace, plan_snapshot, progress_summary,
+        weight_series,
+    )
+    from nutrition_core import ClientProfile, build_plan
+    from pdf_report import generate_pdf
+
+    print("\n=== Progress tracking ===")
+    fails = 0
+
+    def report(label, bad, total=None):
+        nonlocal fails
+        fails += bad
+        suffix = f" ({total} cases)" if total else ""
+        print(f"{label}: {'OK' if bad == 0 else f'FAIL x{bad}'}{suffix}")
+
+    def snap(date, weight, goal="Fat Loss", **extra):
+        return {"date": date, "weight_lbs": weight, "target_calories": 1900,
+                "primary_goal": goal, **extra}
+
+    history = [snap("2026-09-01", 216.0), snap("2026-10-15", 210.0), snap("2026-12-08", 205.0)]
+    now = {"date": "2026-12-22", "weight_lbs": 203.5, "primary_goal": "Fat Loss",
+           "goal_weight_lbs": 191.0, "life_stage": "None"}
+
+    # 1. Known case, worked by hand.
+    s = progress_summary(history, now)
+    report("totals, pace and percent to goal match a hand-worked case", sum([
+        s["total_change"] != -12.5, s["total_days"] != 112,
+        s["last_change"] != -1.5, s["last_days"] != 14,
+        s["pace"] != -0.75, s["expected_pace"] != -0.75,
+        s["pct_to_goal"] != 50, s["done_lbs"] != 12.5, s["span_lbs"] != 25.0,
+        not s["show_chart"], not s["has_distinct_first"],
+        [p["weight_lbs"] for p in s["series"]] != [216.0, 210.0, 205.0, 203.5],
+    ]))
+
+    # 2. What counts as an earlier plan.
+    same_day = history + [snap("2026-12-22", 999.0)]
+    later = history + [snap("2027-02-01", 150.0)]
+    report("no earlier plan -> nothing to compare; same-day and future plans ignored", sum([
+        progress_summary([], now) is not None,
+        progress_summary(None, now) is not None,
+        progress_summary([snap("2026-12-22", 210.0)], now) is not None,
+        weight_series(same_day, now) != weight_series(history, now),
+        weight_series(later, now) != weight_series(history, now),
+        progress_summary(["junk", {"date": "bad"}], now) is not None,
+    ]))
+
+    # 3. Chart needs three weigh-ins; pace needs a week.
+    report("chart appears at three points, pace after seven days", sum([
+        progress_summary(history[-1:], now)["show_chart"],
+        not progress_summary(history[-2:], now)["show_chart"],
+        MIN_CHART_POINTS != 3,
+        progress_summary([snap("2026-12-16", 204.0)], now)["pace"] is not None,   # 6 days
+        progress_summary([snap("2026-12-15", 204.5)], now)["pace"] != -1.0,       # 7 days
+    ]))
+
+    # 4. Expected pace comes from the plan that was being followed.
+    report("expected pace by goal uses the timeframe rates", sum([
+        expected_weekly_pace(snap("2026-01-01", 200, "Fat Loss")) != -0.75,
+        expected_weekly_pace(snap("2026-01-01", 200, "Muscle Gain")) != 0.40,
+        expected_weekly_pace(snap("2026-01-01", 200, "Maintenance")) != 0.0,
+        expected_weekly_pace(snap("2026-01-01", 200, "Body Recomposition")) != 0.0,
+        expected_weekly_pace(snap("2026-01-01", 200, "Reverse Diet")) is not None,
+        expected_weekly_pace(snap("2026-01-01", 200, "Maintenance", life_stage="Pregnant")) is not None,
+        expected_weekly_pace(snap("2026-01-01", 200, "Fat Loss", floor_applied=True)) is not None,
+        expected_weekly_pace(None) is not None,
+    ]))
+
+    # 5. Percent to goal: clamped, direction-aware, absent where it has no meaning.
+    def pct(weight, goal_weight, goal="Fat Loss", life_stage="None", start=200.0):
+        cur = {"date": "2026-12-22", "weight_lbs": weight, "primary_goal": goal,
+               "goal_weight_lbs": goal_weight, "life_stage": life_stage}
+        return progress_summary([snap("2026-10-01", start, goal)], cur)["pct_to_goal"]
+
+    report("percent to goal is clamped and only shown where it means something", sum([
+        pct(190, 180) != 50, pct(180, 180) != 100, pct(170, 180) != 100,
+        pct(205, 180) != 0,                               # moved the wrong way
+        pct(205, 210, "Muscle Gain") != 50,
+        pct(200, 200) is not None,                        # already at goal at the start
+        pct(190, 210) is not None,                        # fat-loss goal above the start
+        pct(190, 180, "Maintenance") is not None,
+        pct(190, 180, "Maintenance", "Pregnant") is not None,
+    ]))
+    preg_now = {**now, "life_stage": "Pregnant", "primary_goal": "Maintenance"}
+    s_preg = progress_summary(history, preg_now)
+    report("pregnancy: no pace, no pace expectation, no percent to goal",
+           int(s_preg["pace"] is not None) + int(s_preg["expected_pace"] is not None)
+           + int(s_preg["pct_to_goal"] is not None))
+
+    # 6. Randomised invariants.
+    rng = random.Random(7)
+    bad = n = 0
+    start_day = datetime.date(2025, 1, 1)
+    for _ in range(3000):
+        count = rng.randint(1, 30)
+        days = sorted(rng.sample(range(0, 700), count))
+        hist = [snap((start_day + datetime.timedelta(days=d)).isoformat(),
+                     round(rng.uniform(100, 320), 1),
+                     rng.choice(["Fat Loss", "Muscle Gain", "Maintenance",
+                                 "Body Recomposition", "Reverse Diet"])) for d in days]
+        rng.shuffle(hist)
+        goal = rng.choice(["Fat Loss", "Muscle Gain", "Maintenance", "Reverse Diet"])
+        cur = {"date": (start_day + datetime.timedelta(days=701)).isoformat(),
+               "weight_lbs": round(rng.uniform(100, 320), 1), "primary_goal": goal,
+               "goal_weight_lbs": round(rng.uniform(100, 320), 1), "life_stage": "None"}
+        r = progress_summary(hist, cur)
+        dates = [p["date"] for p in r["series"]]
+        n += 1
+        bad += any([
+            dates != sorted(dates) or len(set(dates)) != len(dates),
+            len(r["series"]) != count + 1,
+            r["series"][-1]["weight_lbs"] != cur["weight_lbs"],
+            abs(r["total_change"] - (cur["weight_lbs"] - r["series"][0]["weight_lbs"])) > 0.051,
+            abs(r["last_change"] - (cur["weight_lbs"] - r["series"][-2]["weight_lbs"])) > 0.051,
+            r["pct_to_goal"] is not None and not 0 <= r["pct_to_goal"] <= 100,
+            r["done_lbs"] is not None and not 0 <= r["done_lbs"] <= r["span_lbs"],
+            r["show_chart"] != (count + 1 >= 3),
+        ])
+    report("series order, totals and bounds hold for random histories", bad, n)
+
+    # 7. The report builds for every history length, and history never touches the plan.
+    mod = "Moderately Active (moderate exercise 3-5 days/week)"
+    profile = ClientProfile(client_name="Test Client", gender="Female", weight_lbs=160.5,
+                            goal_weight_lbs=145.0, activity_level=mod, plan_date="2026-12-22")
+    plan = build_plan(profile, 50)
+    before = plan_snapshot(profile, plan)
+    bad = n = 0
+    def pdf_text(data):
+        if pymupdf is None:
+            return None
+        return "".join(page.get_text() for page in pymupdf.open(stream=data, filetype="pdf"))
+
+    for count in list(range(0, 13)) + [30, 60]:
+        hist = [snap((datetime.date(2026, 12, 22) - datetime.timedelta(days=7 * (count - i))).isoformat(),
+                     175.0 - i * 0.4) for i in range(count)]
+        data = generate_pdf(profile, plan, history=hist).getvalue()
+        text = pdf_text(data)
+        n += 1
+        bad += not data.startswith(b"%PDF")
+        if text is not None:
+            bad += ("Your Progress" in text) != (count >= 2)      # earlier plans + today >= 3
+            bad += ("Since Last Plan" in text) != (count >= 1)
+            bad += ("Since You Started" in text) != (count >= 2)
+        bad += plan_snapshot(profile, build_plan(profile, 50)) != before
+    preg = ClientProfile(client_name="Test Client", gender="Female", weight_lbs=168.0,
+                         goal_weight_lbs=168.0, activity_level=mod, plan_date="2026-12-22",
+                         primary_goal="Maintenance", fat_loss_type=None, life_stage="Pregnant",
+                         trimester=2, provider_cleared=True)
+    text = pdf_text(generate_pdf(preg, build_plan(preg, 50), history=history).getvalue())
+    bad += text is not None and "Your Progress" in text
+    n += 1
+    if pymupdf is None:
+        print("(pymupdf not installed: PDF text checks skipped, build checks still run)")
+    report("PDF shows the chart only with three weigh-ins, never in pregnancy; plan untouched",
+           bad, n)
+
+    print(f"\nProgress tracking failures: {fails}")
+    return fails
+
+
+test_progress_tracking()

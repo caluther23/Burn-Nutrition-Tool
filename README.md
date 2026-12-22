@@ -41,6 +41,10 @@ Expected: zero mismatches and zero failures in every block.
 - 17,500 input combinations against the original formulas
 - display helpers, hydration/fiber, sample day, batch mode
 - pregnancy, nursing, protein override and the client file
+- progress tracking: totals, pace, percent to goal, chart rules, PDF
+
+The progress block reads text back out of the PDF with `pymupdf` if it is
+installed (`pip install pymupdf`); without it those text checks are skipped.
 
 ---
 
@@ -117,8 +121,30 @@ RDA for that stage (1.1 / 1.3 g per kg).
 **Save client file** downloads a small `.json` file holding the client's
 details and a dated record of the plan. At the next session, load it from
 **Returning client?** at the top of the page, update her weight, and the
-**Progress** tab shows what changed since the last plan. Saving again adds the
-new plan to the history (one entry per date).
+**Progress** tab shows what changed. Saving again adds the new plan to the
+history (one entry per date), so only the latest file needs keeping.
+
+What the Progress tab shows for a returning client:
+
+| Item | Detail |
+|---|---|
+| Since first plan | Total weight change since the oldest saved plan |
+| Since last plan | Change since the most recent saved plan, and how long ago |
+| Goal progress | Share of the way from the first plan's weight to the current goal weight (fat loss, muscle gain and reverse diet only) |
+| Weekly pace | Change per week since the last plan, next to the rate that plan assumed |
+| Weight chart | Appears once there are three weigh-ins (two saved plans plus today), with the goal weight as a dashed line |
+| Plan changes | Calories and macros in the last plan against this one |
+| All saved plans | Every saved plan in a table |
+
+The "plan" pace is the same planning rate the goal timeframe uses
+(`TIMEFRAME_RATES`: 0.75 lb/week fat loss, 0.40 lb/week muscle gain);
+maintenance and recomposition expect steady weight. Pace is held back until a
+week has passed, and is not shown during pregnancy. None of this feeds back
+into a plan: history is display only.
+
+The PDF adds a "Since You Started" line to the client profile and, with three
+or more weigh-ins, a "Your Progress" chart above the weekly check-in table.
+The chart is left out of pregnancy reports.
 
 Nothing is stored on a server: member details stay in the files on the
 trainer's computer. Files saved by the earlier version of the app still load.

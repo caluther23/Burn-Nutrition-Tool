@@ -24,7 +24,10 @@ from reportlab.platypus import (
     SimpleDocTemplate, Spacer, Table, TableStyle,
 )
 from reportlab.lib.utils import ImageReader
+from reportlab.graphics.shapes import Circle, Drawing, Line, PolyLine, String
+from reportlab.pdfbase.pdfmetrics import stringWidth
 
+from client_file import plan_snapshot, progress_summary
 from nutrition_core import (
     LACTATION_CALORIE_ADD, LIFE_STAGE_NURSING, LIFE_STAGE_PREGNANT,
     NURSING_MIN_CALORIES, PREGNANCY_CALORIE_ADD, PREGNANCY_GOAL,
@@ -287,6 +290,117 @@ def _tracker_table(plan_date, s: dict) -> Table:
         ("BOTTOMPADDING", (0, 0), (-1, 0), 4),
     ]))
     return t
+
+
+def _nice_ticks(low: float, high: float, target: int = 4) -> list[float]:
+    """Round axis values covering low..high, about `target` of them."""
+    span = max(high - low, 1e-6)
+    raw = span / target
+    step = next((c for c in (0.5, 1, 2, 5, 10, 20, 25, 50, 100) if c >= raw), 100)
+    first = int(low // step) * step
+    ticks, value = [], first
+    while value <= high + step * 0.999:
+        ticks.append(value)
+        value += step
+    return ticks
+
+
+def _weight_chart(series: list[dict], goal_weight: Optional[float],
+                  width: float = 6.9 * inch, height: float = 1.6 * inch) -> Drawing:
+    """Weight over time with the goal weight as a dashed line.
+
+    Drawn with ReportLab's own shapes so the report needs no charting library.
+    """
+    dates = [datetime.date.fromisoformat(p["date"]) for p in series]
+    weights = [float(p["weight_lbs"]) for p in series]
+
+    values = weights + ([goal_weight] if goal_weight is not None else [])
+    low, high = min(values), max(values)
+    pad = max(1.5, (high - low) * 0.16)
+    ticks = _nice_ticks(low - pad, high + pad)
+    y_min, y_max = ticks[0], ticks[-1]
+
+    left, right, top, bottom = 34, 16, 12, 20
+    plot_w, plot_h = width - left - right, height - top - bottom
+    inset = 22  # keeps the first and last points off the plot edges
+    span_days = max((dates[-1] - dates[0]).days, 1)
+
+    def x_at(d: datetime.date) -> float:
+        return left + inset + (plot_w - 2 * inset) * ((d - dates[0]).days / span_days)
+
+    def y_at(w: float) -> float:
+        return bottom + plot_h * ((w - y_min) / (y_max - y_min))
+
+    d = Drawing(width, height)
+    label_font, bold_font = "Helvetica", "Helvetica-Bold"
+
+    # Horizontal gridlines and their values
+    for tick in ticks:
+        y = y_at(tick)
+        d.add(Line(left, y, left + plot_w, y, strokeColor=BORDER_GREY, strokeWidth=0.5))
+        d.add(String(left - 6, y - 2.7, f"{tick:g}", fontName=label_font, fontSize=7.5,
+                     fillColor=MID_GREY, textAnchor="end"))
+
+    xs = [x_at(day) for day in dates]
+    ys = [y_at(w) for w in weights]
+
+    # Goal line, labelled at whichever end has more room
+    if goal_weight is not None:
+        gy = y_at(goal_weight)
+        d.add(Line(left, gy, left + plot_w, gy, strokeColor=MID_GREY, strokeWidth=0.9,
+                   strokeDashArray=[4, 3]))
+        label_left = abs(ys[0] - gy) >= abs(ys[-1] - gy)
+        d.add(String(left + 4 if label_left else left + plot_w - 4, gy + 3.5,
+                     f"Goal {goal_weight:g} lbs", fontName=bold_font, fontSize=7.5,
+                     fillColor=MID_GREY, textAnchor="start" if label_left else "end"))
+
+    # The trend line and its points
+    flat = [coord for point in zip(xs, ys) for coord in point]
+    d.add(PolyLine(flat, strokeColor=BRAND_BLUE, strokeWidth=2.2, strokeLineJoin=1,
+                   strokeLineCap=1))
+    for i, (x, y) in enumerate(zip(xs, ys)):
+        latest = i == len(xs) - 1
+        d.add(Circle(x, y, 3.4 if latest else 3.0,
+                     fillColor=DEEP_NAVY if latest else colors.white,
+                     strokeColor=DEEP_NAVY if latest else BRAND_BLUE, strokeWidth=1.6))
+
+    # Weight values on the first and last points
+    for i in (0, len(xs) - 1):
+        d.add(String(xs[i], ys[i] + 6.5, f"{weights[i]:g}", fontName=bold_font,
+                     fontSize=8.5, fillColor=DEEP_NAVY, textAnchor="middle"))
+
+    # Dates along the bottom: always the first and last, others where they fit
+    fmt = "%b '%y" if dates[0].year != dates[-1].year else "%b %d"
+    texts = [day.strftime(fmt) for day in dates]
+    widths = [stringWidth(t, label_font, 7.5) for t in texts]
+    gap = 8
+    last_i = len(xs) - 1
+    shown = [0]
+    for i in range(1, last_i):
+        prev = shown[-1]
+        clear_prev = xs[i] - widths[i] / 2 >= xs[prev] + widths[prev] / 2 + gap
+        clear_last = xs[i] + widths[i] / 2 + gap <= xs[last_i] - widths[last_i] / 2
+        if clear_prev and clear_last:
+            shown.append(i)
+    shown.append(last_i)
+    for i in shown:
+        d.add(String(xs[i], bottom - 11, texts[i], fontName=label_font, fontSize=7.5,
+                     fillColor=MID_GREY, textAnchor="middle"))
+    return d
+
+
+def _progress_sentence(progress: dict) -> str:
+    """One client-facing line summarising change since the first plan."""
+    first = progress["first"]
+    since = datetime.date.fromisoformat(first["date"]).strftime("%b %d, %Y")
+    change = progress["total_change"]
+    if abs(change) < 0.05:
+        text = f"Holding at <b>{progress['weight_now']:g} lbs</b> since {since}"
+    else:
+        text = (f"<b>{'Down' if change < 0 else 'Up'} {abs(change):g} lbs</b> since {since}")
+    if progress["pct_to_goal"]:
+        text += f"  ·  <b>{progress['pct_to_goal']}%</b> of the way to your goal"
+    return text + "."
 
 
 def _sample_day_table(plan: NutritionPlan, meals: int, s: dict) -> Optional[Table]:
@@ -645,11 +759,16 @@ def generate_pdf(profile: ClientProfile, plan: NutritionPlan,
                  show_food_anchors: bool = True,
                  show_sample_day: bool = True,
                  show_tracker: bool = True,
-                 previous: Optional[dict] = None) -> io.BytesIO:
+                 previous: Optional[dict] = None,
+                 history: Optional[list[dict]] = None) -> io.BytesIO:
     """Build the report and return a seek(0) BytesIO buffer.
 
     `previous` is an optional earlier plan snapshot (see client_file.py); when
     given, the profile shows the weight change since that plan.
+
+    `history` is the client's full list of saved plan snapshots. With it the
+    profile also shows the change since the first plan, and once there are
+    enough weigh-ins the report includes a weight chart.
 
     The story flows continuously rather than forcing page breaks, with
     KeepTogether guards around each block, so extra content (a pregnancy or
@@ -671,6 +790,10 @@ def generate_pdf(profile: ClientProfile, plan: NutritionPlan,
     pregnant = plan.life_stage == LIFE_STAGE_PREGNANT
     nursing = plan.life_stage == LIFE_STAGE_NURSING
     trimester_label = TRIMESTER_LABELS.get(plan.trimester, "")
+
+    progress = progress_summary(history, plan_snapshot(profile, plan)) if history else None
+    if progress and previous is None:
+        previous = progress["previous"]
 
     guide_heading = ParagraphStyle(
         "GuideHeading", parent=s["heading"], fontSize=11.5, spaceBefore=7, spaceAfter=2,
@@ -737,6 +860,14 @@ def generate_pdf(profile: ClientProfile, plan: NutritionPlan,
     if plan.timeframe and not plan.floor_applied:
         months, days, weeks = plan.timeframe
         rows.append(("Est. Timeframe", f"~{months} months, {days} days ({weeks:g} weeks)"))
+    if progress and progress["has_distinct_first"]:
+        first = progress["first"]
+        first_date = _parse_date(first["date"], plan_date)
+        total = progress["total_change"]
+        total_txt = "no change" if abs(total) < 0.05 else f"{total:+.1f} lbs"
+        rows.append(("Since You Started",
+                     f"{first['weight_lbs']:g} lbs on {first_date.strftime('%b %d, %Y')} → "
+                     f"{profile.weight_lbs:g} lbs today ({total_txt})"))
     if previous and previous.get("weight_lbs"):
         prev_w = float(previous["weight_lbs"])
         prev_date = _parse_date(previous.get("date"), plan_date)
@@ -894,9 +1025,22 @@ def generate_pdf(profile: ClientProfile, plan: NutritionPlan,
                 first = False
             story.append(KeepTogether(entry))
 
-    # ---------- Tracker ----------
-    if show_tracker:
+    # ---------- Progress chart (returning clients with enough weigh-ins) ----------
+    # Sits beside the check-in tracker near the end: where they have been,
+    # then where they log what comes next. The first page stays the same for
+    # every client. Left out during pregnancy, when the scale is not the goal.
+    if progress and progress["show_chart"] and not pregnant:
         story.append(KeepTogether([
+            Paragraph("Your Progress", s["heading"]),
+            Paragraph(_progress_sentence(progress), guide_body),
+            Spacer(1, 4),
+            _weight_chart(progress["series"], progress["goal_weight"]),
+        ]))
+
+    # ---------- Tracker ----------
+    closing = []
+    if show_tracker:
+        closing.extend([
             Paragraph("Weekly Check-In", s["heading"]),
             Paragraph(
                 "Same day, same conditions each week — first thing in the morning, "
@@ -904,7 +1048,7 @@ def generate_pdf(profile: ClientProfile, plan: NutritionPlan,
                 "number tells you more than daily ups and downs.", guide_body),
             Spacer(1, 5),
             _tracker_table(plan_date, s),
-        ]))
+        ])
 
     # ---------- Contact / hand-off ----------
     contact_bits = []
@@ -931,9 +1075,9 @@ def generate_pdf(profile: ClientProfile, plan: NutritionPlan,
             step += (" After your baby arrives we will rebuild your plan, including a "
                      "nursing adjustment if you breastfeed.")
 
-    # The disclaimer travels with the final block so it can never sit alone
-    # at the top of an otherwise empty page.
-    story.append(KeepTogether([
+    # The check-in tracker, next step and disclaimer close the report as one
+    # block, so the last page can never hold just a line or two on its own.
+    story.append(KeepTogether(closing + [
         Paragraph("Your Next Step", s["heading"]),
         _callout(f"{step}<br/>{contact_line}", s, strong=True),
         Spacer(1, 10),

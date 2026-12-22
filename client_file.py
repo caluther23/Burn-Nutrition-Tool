@@ -25,9 +25,23 @@ from __future__ import annotations
 import datetime
 from typing import Optional
 
-from nutrition_core import PREGNANCY_GOAL, ClientProfile, NutritionPlan
+from nutrition_core import (
+    GAIN_GOALS, LIFE_STAGE_PREGNANT, LOSS_GOALS, PREGNANCY_GOAL, TIMEFRAME_RATES,
+    ClientProfile, NutritionPlan,
+)
 
 FILE_VERSION = 2
+
+# A weight trend needs at least this many weigh-ins before it is worth drawing;
+# two points are just a straight line.
+MIN_CHART_POINTS = 3
+
+# Weekly pace is only reported once at least this many days separate two plans.
+# Day-to-day scale noise swamps real change over anything shorter.
+MIN_PACE_DAYS = 7
+
+# Goals where the scale is expected to stay roughly where it is.
+STEADY_GOALS = {"Maintenance", "Body Recomposition"}
 
 # Fields compared between two snapshots: (key, label, unit, decimals)
 COMPARE_FIELDS = [
@@ -65,6 +79,7 @@ def plan_snapshot(profile: ClientProfile, plan: NutritionPlan) -> dict:
         "fat_g": plan.fat_g,
         "carb_g": plan.carb_g,
         "protein_overridden": plan.protein_overridden,
+        "floor_applied": plan.floor_applied,
     }
 
 
@@ -150,3 +165,98 @@ def days_between(earlier_iso: str, later_iso: str) -> int:
                 - datetime.date.fromisoformat(earlier_iso)).days
     except (TypeError, ValueError):
         return 0
+
+
+# ============================================================
+#  PROGRESS OVER TIME  (display only — nothing here feeds a plan)
+# ============================================================
+
+def weight_series(history: Optional[list[dict]], current: dict) -> list[dict]:
+    """Every weigh-in up to and including the current plan, oldest first.
+
+    The current plan always supplies the last point. A saved plan from the
+    same date is replaced by it, and anything dated later is left out.
+    """
+    today = _iso(current.get("date")) or datetime.date.today().isoformat()
+    points = [{"date": e["date"], "weight_lbs": e["weight_lbs"]}
+              for e in clean_history(history or []) if e["date"] < today]
+    points.append({"date": today, "weight_lbs": float(current["weight_lbs"])})
+    return points
+
+
+def expected_weekly_pace(snapshot: Optional[dict]) -> Optional[float]:
+    """Signed lbs/week a saved plan was built around, or None if it has no rate.
+
+    Uses the same planning rates as the goal timeframe estimate, so the app
+    never states two different expectations for the same plan.
+    """
+    if not snapshot or snapshot.get("life_stage") == LIFE_STAGE_PREGNANT:
+        return None
+    if snapshot.get("floor_applied"):
+        return None  # the calorie floor changed the plan; the usual rate no longer applies
+    goal = snapshot.get("primary_goal")
+    if goal in STEADY_GOALS:
+        return 0.0
+    rate = TIMEFRAME_RATES.get(goal)
+    if rate is None:
+        return None
+    return -rate if goal in LOSS_GOALS else rate
+
+
+def progress_summary(history: Optional[list[dict]], current: dict) -> Optional[dict]:
+    """Everything the Progress tab and the report say about change over time.
+
+    Returns None when there is no earlier plan to compare against.
+    """
+    series = weight_series(history, current)
+    if len(series) < 2:
+        return None
+
+    earlier = [e for e in clean_history(history or []) if e["date"] < series[-1]["date"]]
+    first, previous = earlier[0], earlier[-1]
+    weight_now = series[-1]["weight_lbs"]
+    pregnant_now = current.get("life_stage") == LIFE_STAGE_PREGNANT
+
+    total_days = days_between(first["date"], series[-1]["date"])
+    last_days = days_between(previous["date"], series[-1]["date"])
+    total_change = round(weight_now - first["weight_lbs"], 1)
+    last_change = round(weight_now - previous["weight_lbs"], 1)
+
+    # ---- Pace since the last plan, against what that plan was built around ----
+    pace = expected = None
+    if not pregnant_now and previous.get("life_stage") != LIFE_STAGE_PREGNANT:
+        if last_days >= MIN_PACE_DAYS:
+            pace = round(last_change / (last_days / 7), 2)
+        expected = expected_weekly_pace(previous)
+
+    # ---- Share of the way from the starting weight to the current goal weight ----
+    goal_weight = pct = done = span = None
+    goal = current.get("primary_goal")
+    if not pregnant_now and goal in (LOSS_GOALS | GAIN_GOALS):
+        try:
+            goal_weight = float(current.get("goal_weight_lbs"))
+        except (TypeError, ValueError):
+            goal_weight = None
+    if goal_weight is not None:
+        start = first["weight_lbs"]
+        span_signed = goal_weight - start
+        # Only meaningful when the goal lies in the direction this goal type moves.
+        right_way = span_signed < 0 if goal in LOSS_GOALS else span_signed > 0
+        if right_way:
+            span = round(abs(span_signed), 1)
+            moved = (weight_now - start) / span_signed       # 1.0 = at goal
+            pct = int(round(max(0.0, min(1.0, moved)) * 100))
+            done = round(max(0.0, min(span, moved * span)), 1)
+
+    return {
+        "series": series,
+        "first": first, "previous": previous,
+        "has_distinct_first": first["date"] != previous["date"],
+        "weight_now": weight_now,
+        "total_change": total_change, "total_days": total_days,
+        "last_change": last_change, "last_days": last_days,
+        "pace": pace, "expected_pace": expected,
+        "goal_weight": goal_weight, "pct_to_goal": pct,
+        "done_lbs": done, "span_lbs": span,
+        "show_chart": len(series) >= MIN_CHART_POINTS,
+    }

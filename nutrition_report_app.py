@@ -30,8 +30,8 @@ from pathlib import Path
 import streamlit as st
 
 from client_file import (
-    build_client_file, compare_snapshots, days_between, parse_client_file,
-    plan_snapshot, previous_snapshot,
+    build_client_file, compare_snapshots, parse_client_file,
+    plan_snapshot, previous_snapshot, progress_summary,
 )
 from nutrition_core import (
     ACTIVITY_MULTIPLIERS, FAT_LOSS_INTENSITIES, GAIN_GOALS, GENDERS, GOALS,
@@ -305,6 +305,25 @@ st.markdown(f"""
         background: transparent !important; color: {INK_SOFT} !important; font-weight: 600;
     }}
 
+    /* ---------- Progress tab ---------- */
+    .bbc-aside {{ color: {INK_SOFT}; font-size: 0.88rem; margin-left: 0.7rem; }}
+    .st-key-weight_chart {{ margin-top: 0.5rem; }}
+    .bbc-scroll {{ overflow-x: auto; }}
+    .bbc-scroll td:first-child {{ white-space: nowrap; }}
+    @media (max-width: 640px) {{
+        /* Phones: headline tiles sit two to a row instead of one long stack. */
+        :is(.st-key-progress_tiles, .st-key-goal_tiles, .st-key-preg_tiles)
+        [data-testid="stHorizontalBlock"] {{
+            flex-wrap: wrap; gap: 0.6rem;
+        }}
+        :is(.st-key-progress_tiles, .st-key-goal_tiles, .st-key-preg_tiles)
+        [data-testid="stColumn"] {{
+            flex: 1 1 calc(50% - 0.3rem) !important;
+            min-width: calc(50% - 0.3rem) !important; width: auto !important;
+        }}
+        .bbc-aside {{ display: block; margin-left: 0; }}
+    }}
+
     /* ---------- Sliders ---------- */
     /* The value above the thumb is drawn in brand blue (2.5:1 on white). */
     [data-testid="stSliderThumbValue"] {{ color: {INK} !important; font-weight: 600; }}
@@ -500,6 +519,115 @@ def section(title: str, hint: str = "", major: bool = False) -> None:
 
 def card(text: str) -> None:
     st.markdown(f'<div class="bbc-card">{text}</div>', unsafe_allow_html=True)
+
+
+def signed(value: float, unit: str = "", decimals: int = 1) -> str:
+    """A change with a real minus sign: -2.5 -> '−2.5 lbs'; 0 -> 'No change'."""
+    if round(value, decimals) == 0:
+        return "No change"
+    number = f"{abs(value):,.{decimals}f}".rstrip("0").rstrip(".") if decimals else f"{abs(value):,.0f}"
+    return f"{'+' if value > 0 else '−'}{number}{(' ' + unit) if unit else ''}"
+
+
+def short_date(iso: str, with_year: bool = False) -> str:
+    """'Dec 08', with the year added when asked for or when it is not this year."""
+    d = datetime.date.fromisoformat(iso)
+    if with_year or d.year != datetime.date.today().year:
+        return d.strftime("%b %d, %Y")
+    return d.strftime("%b %d")
+
+
+def weight_chart_spec(series: list[dict], goal_weight: float | None) -> dict:
+    """Vega-Lite spec: weight over time, goal weight as a dashed reference line.
+
+    Written as a plain spec (data inline) so it depends on nothing beyond
+    Streamlit's own chart renderer.
+    """
+    dates = [datetime.date.fromisoformat(p["date"]) for p in series]
+    weights = [float(p["weight_lbs"]) for p in series]
+    last = len(series) - 1
+    rows = [{
+        "date": d.isoformat(),
+        "weight": w,
+        "when": d.strftime("%b %d, %Y"),
+        "label": f"{w:g}",
+        "end": i in (0, last),
+        "latest": i == last,
+    } for i, (d, w) in enumerate(zip(dates, weights))]
+
+    values = weights + ([goal_weight] if goal_weight is not None else [])
+    low, high = min(values), max(values)
+    pad = max(2.0, (high - low) * 0.18)
+    multi_year = dates[0].year != dates[-1].year
+
+    x_axis = {
+        "format": "%b '%y" if multi_year else "%b %d",
+        "labelOverlap": "greedy", "grid": False, "labelPadding": 8,
+        "domainColor": BLUE_LINE, "tickColor": BLUE_LINE, "labelFlush": False,
+    }
+    if len(series) <= 7:
+        # Few weigh-ins: put a date under each one rather than at round intervals.
+        x_axis["values"] = [{"year": d.year, "month": d.month, "date": d.day} for d in dates]
+    else:
+        x_axis["tickCount"] = 6
+    x = {"field": "date", "type": "temporal", "title": None, "axis": x_axis,
+         "scale": {"padding": 30}}
+    y = {"field": "weight", "type": "quantitative", "title": "Weight (lbs)",
+         "scale": {"domain": [low - pad, high + pad], "zero": False, "nice": False},
+         "axis": {"tickCount": 5, "domain": False, "ticks": False, "labelPadding": 8,
+                  "gridColor": "#E3F4FA", "titlePadding": 10}}
+    points = {"values": rows}
+
+    layers = []
+    if goal_weight is not None:
+        goal = {"values": [{"goal": goal_weight, "text": f"Goal {goal_weight:g} lbs"}]}
+        goal_y = {"field": "goal", "type": "quantitative"}
+        # Label the goal at whichever end of the line is further from it.
+        at_left = abs(weights[0] - goal_weight) >= abs(weights[-1] - goal_weight)
+        label_mark = {"type": "text", "baseline": "bottom", "dy": -5, "fontSize": 12,
+                      "fontWeight": 600, "color": INK_SOFT}
+        label_mark.update({"x": 0, "align": "left", "dx": 6} if at_left
+                          else {"x": "width", "align": "right", "dx": -6})
+        layers += [
+            {"data": goal, "mark": {"type": "rule", "color": INK_SOFT,
+                                    "strokeDash": [6, 5], "strokeWidth": 1.5},
+             "encoding": {"y": goal_y}},
+            {"data": goal, "mark": label_mark,
+             "encoding": {"y": goal_y, "text": {"field": "text", "type": "nominal"}}},
+        ]
+    layers += [
+        {"data": points,
+         "mark": {"type": "line", "color": BRAND_BLUE, "strokeWidth": 3},
+         "encoding": {"x": x, "y": y}},
+        {"data": points,
+         "mark": {"type": "point", "size": 95, "filled": True, "opacity": 1, "strokeWidth": 2.5},
+         "encoding": {
+             "x": x, "y": y,
+             "fill": {"condition": {"test": "datum.latest", "value": INK}, "value": WHITE},
+             "stroke": {"condition": {"test": "datum.latest", "value": INK},
+                        "value": BRAND_BLUE},
+             "tooltip": [{"field": "when", "type": "nominal", "title": "Date"},
+                         {"field": "weight", "type": "quantitative",
+                          "title": "Weight (lbs)", "format": ".1f"}],
+         }},
+        {"data": points, "transform": [{"filter": "datum.end"}],
+         "mark": {"type": "text", "dy": -15, "fontSize": 13, "fontWeight": 700, "color": INK},
+         "encoding": {"x": x, "y": y, "text": {"field": "label", "type": "nominal"}}},
+    ]
+
+    font = '"Source Sans", "Source Sans Pro", sans-serif'
+    return {
+        "height": 270,
+        "layer": layers,
+        "background": WHITE,
+        "config": {
+            "font": font,
+            "view": {"stroke": None},
+            "axis": {"labelColor": INK_SOFT, "titleColor": INK_SOFT, "labelFontSize": 12,
+                     "titleFontSize": 12, "titleFontWeight": 600,
+                     "labelFont": font, "titleFont": font},
+        },
+    }
 
 
 def md(text: str) -> str:
@@ -826,6 +954,7 @@ plan = build_plan(profile, profile.fat_carb_balance)
 snapshot = plan_snapshot(profile, plan)
 history = ss.get("client_history") or []
 previous = previous_snapshot(history, profile.plan_date)
+progress = progress_summary(history, snapshot)
 
 is_nursing = plan.life_stage == LIFE_STAGE_NURSING
 tri_label = TRIMESTER_LABELS.get(plan.trimester, "")
@@ -944,8 +1073,10 @@ if plan.warnings:
         )
 
 # ---------- Detail, one topic at a time ----------
+# The key keeps the open tab open when the inputs above change shape
+# (for example, switching goal adds or removes the goal-weight field).
 tab_tune, tab_food, tab_why, tab_progress = st.tabs(
-    ["Fine-tune", "Food guide", "Why these numbers", "Progress"]
+    ["Fine-tune", "Food guide", "Why these numbers", "Progress"], key="results_tabs",
 )
 
 with tab_tune:
@@ -1096,15 +1227,71 @@ with tab_why:
 with tab_progress:
     shown_any = False
 
+    # ---------- Progress so far (returning clients) ----------
+    if progress:
+        shown_any = True
+        first, last = progress["first"], progress["previous"]
+        earlier_plans = len(progress["series"]) - 1
+        st.markdown(
+            f"<b>Progress so far</b><span class='bbc-aside'>"
+            f"{earlier_plans} earlier plan{'s' if earlier_plans != 1 else ''} on file"
+            f" · first on {short_date(first['date'], with_year=True)}</span>",
+            unsafe_allow_html=True,
+        )
+
+        tiles: list[tuple[str, str, str]] = []
+        if progress["has_distinct_first"]:
+            tiles.append(("Since first plan", signed(progress["total_change"], "lbs"),
+                          f"from {first['weight_lbs']:g} lbs · {short_date(first['date'])}"))
+        gap = progress["last_days"]
+        tiles.append(("Since last plan", signed(progress["last_change"], "lbs"),
+                      f"{gap} day{'s' if gap != 1 else ''} ago · {short_date(last['date'])}"))
+        if progress["pct_to_goal"] is not None:
+            tiles.append(("Goal progress", f"{progress['pct_to_goal']}%",
+                          f"{progress['done_lbs']:g} of {progress['span_lbs']:g} lbs"))
+        if not is_pregnant and last.get("life_stage") != LIFE_STAGE_PREGNANT:
+            expected = progress["expected_pace"]
+            if expected is None:
+                plan_note = "since the last plan"
+            elif expected == 0:
+                plan_note = "plan: hold steady"
+            else:
+                plan_note = f"plan: about {signed(expected, decimals=2)}"
+            if progress["pace"] is None:
+                tiles.append(("Weekly pace", "—", "under a week — too soon to tell"))
+            else:
+                pace_text = signed(progress["pace"], "lb/wk", decimals=2)
+                tiles.append(("Weekly pace",
+                              "Steady" if pace_text == "No change" else pace_text, plan_note))
+
+        with st.container(key="progress_tiles"):
+            for col, (label, value, note) in zip(st.columns(len(tiles)), tiles):
+                col.metric(label, value, delta=note, delta_color="off")
+
+        if progress["show_chart"]:
+            series = progress["series"]
+            alt_text = (f"Weight chart: {series[0]['weight_lbs']:g} lbs on "
+                        f"{short_date(series[0]['date'], True)} to "
+                        f"{series[-1]['weight_lbs']:g} lbs on "
+                        f"{short_date(series[-1]['date'], True)}.")
+            if progress["goal_weight"] is not None:
+                alt_text += f" Goal weight {progress['goal_weight']:g} lbs."
+            st.vega_lite_chart(weight_chart_spec(series, progress["goal_weight"]),
+                               width="stretch", theme=None, alt=alt_text,
+                               key="weight_chart")
+        else:
+            st.caption("A weight chart appears here once three plans are saved.")
+
     if plan.timeframe and not plan.floor_applied:
         shown_any = True
         months, days, weeks = plan.timeframe
         st.markdown("**Goal estimate**")
-        t1, t2, t3 = st.columns(3)
-        t1.metric("Goal weight", f"{profile.goal_weight_lbs:g} lbs")
-        t2.metric("Change needed",
-                  f"{abs(profile.goal_weight_lbs - profile.weight_lbs):g} lbs")
-        t3.metric("Estimated time", f"{months} mo, {days} d")
+        with st.container(key="goal_tiles"):
+            t1, t2, t3 = st.columns(3)
+            t1.metric("Goal weight", f"{profile.goal_weight_lbs:g} lbs")
+            t2.metric("Still to go" if progress else "Change needed",
+                      f"{abs(profile.goal_weight_lbs - profile.weight_lbs):g} lbs")
+            t3.metric("Estimated time", f"{months} mo, {days} d")
         target_date = datetime.date.today() + datetime.timedelta(weeks=weeks)
         st.caption(
             f"At the planned rate, that lands around **{target_date.strftime('%B %Y')}**. "
@@ -1114,28 +1301,37 @@ with tab_progress:
     if is_pregnant and plan.gain_range:
         shown_any = True
         st.markdown("**Pregnancy weight gain**")
-        w1, w2, w3 = st.columns(3)
-        w1.metric("Pre-pregnancy BMI", f"{plan.pre_pregnancy_bmi:g}",
-                  help=plan.pre_pregnancy_bmi_category)
-        w2.metric("Recommended total", f"{plan.gain_range[0]}–{plan.gain_range[1]} lbs")
-        w3.metric("So far", f"{plan.gain_so_far:+g} lbs")
+        with st.container(key="preg_tiles"):
+            w1, w2, w3 = st.columns(3)
+            w1.metric("Pre-pregnancy BMI", f"{plan.pre_pregnancy_bmi:g}",
+                      help=plan.pre_pregnancy_bmi_category)
+            w2.metric("Recommended total", f"{plan.gain_range[0]}–{plan.gain_range[1]} lbs")
+            w3.metric("So far", f"{plan.gain_so_far:+g} lbs")
         st.caption("Recommended total gain across the whole pregnancy for a single baby, "
                    "based on her pre-pregnancy BMI.")
 
+    # ---------- What changed in the plan itself ----------
     if previous:
-        shown_any = True
-        prev_date = datetime.date.fromisoformat(previous["date"])
-        gap = days_between(previous["date"], snapshot["date"])
-        st.markdown(f"**Since the last plan** — {prev_date.strftime('%b %d, %Y')} "
-                    f"({gap} day{'s' if gap != 1 else ''} ago)")
-        comparison = compare_snapshots(previous, snapshot)
-        for col, row in zip(st.columns(len(comparison)), comparison):
-            fmt = f"{{:,.{row['decimals']}f}}"
-            change = row["change"]
-            change_text = ("no change" if change == 0
-                           else f"{'+' if change > 0 else '−'}{fmt.format(abs(change))} {row['unit']}")
-            col.metric(row["label"], f"{fmt.format(row['after'])} {row['unit']}",
-                       delta=change_text, delta_color="off")
+        plan_rows = [r for r in compare_snapshots(previous, snapshot)
+                     if r["key"] != "weight_lbs"]
+        if plan_rows:
+            st.markdown(f"**Plan changes since {short_date(previous['date'], True)}**")
+            body = ""
+            for row in plan_rows:
+                fmt = f"{{:,.{row['decimals']}f}}"
+                unit = "" if row["unit"] == "cal" else " g"
+                body += (
+                    f"<tr><td>{row['label']}</td>"
+                    f"<td class='num'>{fmt.format(row['before'])}{unit}</td>"
+                    f"<td class='num'>{fmt.format(row['after'])}{unit}</td>"
+                    f"<td class='num'>{signed(row['change'], decimals=row['decimals'])}</td></tr>"
+                )
+            st.markdown(
+                "<table class='bbc-table'><thead><tr><th>Daily target</th>"
+                "<th class='num'>Last plan</th><th class='num'>This plan</th>"
+                f"<th class='num'>Change</th></tr></thead><tbody>{body}</tbody></table>",
+                unsafe_allow_html=True,
+            )
 
     if history:
         shown_any = True
@@ -1151,10 +1347,11 @@ with tab_progress:
                 for e in reversed(history)
             )
             st.markdown(
-                "<table class='bbc-table'><thead><tr><th>Date</th><th class='num'>Weight</th>"
+                "<div class='bbc-scroll'><table class='bbc-table'><thead><tr><th>Date</th>"
+                "<th class='num'>Weight</th>"
                 "<th class='num'>Calories</th><th class='num'>P</th><th class='num'>F</th>"
                 f"<th class='num'>C</th><th>Goal</th></tr></thead><tbody>{table_rows}"
-                "</tbody></table>",
+                "</tbody></table></div>",
                 unsafe_allow_html=True,
             )
 
@@ -1165,8 +1362,8 @@ with tab_progress:
         else:
             st.markdown("**No history yet**")
             st.caption("Save the client file below after this session. Load it next time "
-                       "and this tab will show what has changed — weight, calories, "
-                       "and macros.")
+                       "and this tab will show what has changed — weight, pace, and the "
+                       "plan itself — with a weight chart once three plans are saved.")
 
 
 # ============================================================
@@ -1205,13 +1402,13 @@ pdf_options = dict(
     show_tracker=show_tracker,
 )
 fingerprint = json.dumps(
-    {"profile": profile.to_dict(), "options": pdf_options, "previous": previous},
+    {"profile": profile.to_dict(), "options": pdf_options, "history": history},
     sort_keys=True, default=str,
 )
 if ss.get("_pdf_fingerprint") != fingerprint:
     try:
         ss["_pdf_bytes"] = generate_pdf(profile, plan, previous=previous,
-                                        **pdf_options).getvalue()
+                                        history=history, **pdf_options).getvalue()
         ss["_pdf_fingerprint"] = fingerprint
     except Exception:  # noqa: BLE001 — show a message rather than a broken page
         ss["_pdf_bytes"] = None
